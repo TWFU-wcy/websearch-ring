@@ -15,7 +15,8 @@ import { cancelNotification, initRequest, startServer, toolsCallRequest } from "
 const args = process.argv.slice(2);
 const offline = args.includes("--offline") || process.env.SMOKE_MODE === "offline";
 const query = args.find((a) => !a.startsWith("--")) || process.env.SMOKE_QUERY || "nodejs latest version";
-const waitMs = Number(process.env.WAIT_MS || 30000);
+const rawWait = Number(process.env.WAIT_MS);
+const waitMs = Number.isFinite(rawWait) && rawWait > 0 ? rawWait : 30000;
 
 const pkg = JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8"));
 

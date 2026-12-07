@@ -1,6 +1,6 @@
 {
   "name": "websearch-ring",
-  "version": "1.2.0",
+  "version": "1.2.3",
   "description": "Multi-vendor web search MCP server with keyless-first rotation, automatic failover, bounded TTL cache, and concurrent-request coalescing.",
   "type": "module",
   "bin": {
@@ -14,10 +14,7 @@
     "index.js",
     "README.md",
     "CHANGELOG.md",
-    "LICENSE",
-    "smoke-test.mjs",
-    "test",
-    "docs"
+    "LICENSE"
   ],
   "scripts": {
     "start": "node index.js",

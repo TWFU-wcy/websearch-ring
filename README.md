@@ -34,15 +34,15 @@
 ## 特性
 
 - ✅ **厂商轮盘**：默认 `exa → tavily → bing`，失败 / 超时 / 限流自动 failover
-- ✅ **Keyless 优先**：可选 `EXA_API_KEY` / `TAVILY_API_KEY` 提额度
-- ✅ **有界 TTL 缓存**：默认 20 分钟（`WEBSEARCH_TTL_MS`）+ 容量上限（`WEBSEARCH_CACHE_MAX`，默认 512 条，LRU 淘汰）+ 周期过期清理
+- ✅ **Keyless 优先**：可选 `EXA_API_KEY`（仅通过 `x-api-key` 请求头传输，不拼入 URL）/ `TAVILY_API_KEY` 提额度
+- ✅ **有界 TTL 缓存**：默认 20 分钟（`WEBSEARCH_TTL_MS`）+ 容量上限（`WEBSEARCH_CACHE_MAX`，默认 512 条，先清过期再按 LRU 淘汰）+ 周期过期清理
 - ✅ **并发合并**：相同 query 并发只打一次后端
-- ✅ **支持取消**：`notifications/cancelled` 会真正中止上游请求，且不写入缓存
+- ✅ **支持取消**：`notifications/cancelled` 会真正中止上游请求或立刻移出排队队列，且不写入缓存
 - ✅ **并发有界**：`WEBSEARCH_MAX_INFLIGHT`（默认 16）限制同时打到厂商的请求数，超出排队而非拒绝
-- ✅ **响应体限长**：上游响应封顶 5MB，异常/被劫持的上游无法耗尽内存
-- ✅ **配置严格校验**：数值型变量非法时给出明确错误（变量名、收到的值、期望格式），不会被「全部厂商失败」吞掉
+- ✅ **响应体流式限长**：真实 `fetch()` 响应按字节流式读取并封顶 5MB，超限立即 cancel 流，异常/被劫持的上游无法耗尽内存
+- ✅ **配置严格校验**：数值型与 Header 型变量非法时给出明确错误（变量名、收到的值、期望格式），不会被「全部厂商失败」吞掉
 - ✅ **可审计**：via 来源 + 失败 attempts + 截断标记 + stderr 上的缓存命中/容量诊断
-- ✅ **单文件**：约 870 行有效代码，无构建、无 dependencies
+- ✅ **单文件**：一份 `index.js`，无构建、无 dependencies
 
 ---
 
@@ -51,7 +51,7 @@
 ### 1. 测试（可选）
 
 ```bash
-npm test                          # 确定性单测：47 项，不联网，全绿才算通过
+npm test                          # 确定性单测：66 项，不联网，全绿才算通过
 node smoke-test.mjs --offline     # 离线冒烟：initialize / tools/list / 参数校验 / 取消
 node smoke-test.mjs "杭州周末天气"  # 完整冒烟：真联网搜索 + 缓存断言
 ```
@@ -93,7 +93,7 @@ claude mcp add websearch-ring -- node /absolute/path/to/websearch-ring/index.js
 }
 ```
 
-任何支持 **command + args + env** 的 MCP 客户端都是同一套路。
+任何支持 **command + args + env** 的 MCP 客户端都是同一套路。也支持通过 npm 全局安装 / `npx` 软链调用（已正确解析 symlink 与 Windows 路径大小写）。
 
 ---
 
@@ -107,9 +107,9 @@ claude mcp add websearch-ring -- node /absolute/path/to/websearch-ring/index.js
 | `WEBSEARCH_TTL_MS` | `1200000` | 整数 0–2592000000 | 缓存 TTL；`0` 关闭缓存 |
 | `WEBSEARCH_CACHE_MAX` | `512` | 整数 1–100000 | 缓存条目上限（超出按 LRU 淘汰）；默认 512 条时约 512 × 8KB ≈ 4MB |
 | `WEBSEARCH_MAX_INFLIGHT` | `16` | 整数 1–256 | 同时进行的厂商请求数上限；超出的查询**排队等待**（stderr 提示），不报错 |
-| `EXA_API_KEY` | （空） | — | 空则 keyless |
-| `TAVILY_API_KEY` | （空） | — | 空则 keyless |
-| `WEBSEARCH_UA` | Chrome UA | 非空字符串 | Bing 抓取 UA |
+| `EXA_API_KEY` | （空） | 单行非空字符串 | 空则 keyless；仅通过 `x-api-key` 请求头发送，不进入 URL；自动去除首尾空白，拒绝内置换行符 |
+| `TAVILY_API_KEY` | （空） | 单行非空字符串 | 空则 keyless；自动去除首尾空白，拒绝内置换行符 |
+| `WEBSEARCH_UA` | Chrome UA | 单行非空字符串 | Bing（`cn.bing.com`，`Accept-Language: zh-CN`）抓取 UA；自动去除首尾空白，拒绝内置换行符 |
 
 **数值型变量严格校验**，三种情况行为确定：
 
@@ -159,6 +159,8 @@ websearch-ring is misconfigured, so no search was performed. Fix the environment
 | `query` 缺失 / 非字符串 / 全空白 | `-32602 Invalid params: "query" must be a non-empty string, received …` |
 | `query` 超过 1000 字符 | `-32602 Invalid params: "query" is N characters long; the maximum is 1000.` |
 | `numResults` 非数字（如 `"3"`、`NaN`） | `-32602 Invalid params: "numResults" must be a finite number, received …` |
+| 传入未声明的额外参数（如 `limit`） | `-32602 Invalid params: unexpected argument(s) …`（与 `additionalProperties: false` 一致） |
+| 缺少或非法 `method` 字段 | `-32600 Invalid Request: "method" must be a non-empty string` |
 | 未知 tool / 未知方法 | `-32602` / `-32601` |
 | 请求体不是合法 JSON | `-32700 Parse error`（`id: null`） |
 | 全部厂商失败 | 正常响应 + `isError: true` + `Attempts:` 列表 |
@@ -169,11 +171,11 @@ websearch-ring is misconfigured, so no search was performed. Fix the environment
 
 | 命令 | 内容 | 是否联网 |
 |------|------|----------|
-| `npm test` | `test/unit.test.mjs`（配置解析、实体解码、厂商解析、缓存淘汰/过期、缓存命中与合并、取消、render、JSON-RPC 错误码）+ `test/server.test.mjs`（真实 stdio 进程：配置错误、协议错误码、取消、import 无副作用、优雅退出） | 否，确定性 |
+| `npm test` | `test/unit.test.mjs`（配置解析、实体解码、厂商解析、流式响应限长、缓存淘汰/过期、缓存命中与合并、信号量与取消、render、JSON-RPC 协议与嵌入模式）+ `test/server.test.mjs`（真实 stdio 进程：配置错误、协议错误码、取消、import 无副作用、优雅退出） | 否，确定性 |
 | `node smoke-test.mjs --offline` | 离线冒烟：协议 + 参数校验 + 取消断言 | 否 |
 | `node smoke-test.mjs "query"` | 完整冒烟：真实搜索 + 缓存命中断言 | 是 |
 
-CI 的阻塞 job 只跑前两项（离线、确定性，失败即红灯）；真实联网冒烟是**独立、非阻塞**的 job（`continue-on-error: true`，也可用 `workflow_dispatch` 手动触发），因为 keyless 后端从 CI runner 访问经常失败，不应该决定 CI 红绿。
+CI 的阻塞 job 在 **Ubuntu（Node 18 / 20 / 22）与 Windows（Node 20）** 矩阵上跑前两项（离线、确定性，失败即红灯）；真实联网冒烟是**独立、非阻塞**的 job（`continue-on-error: true`，也可用 `workflow_dispatch` 手动触发），因为 keyless 后端从 CI runner 访问经常失败，不应该决定 CI 红绿。
 
 ---
 

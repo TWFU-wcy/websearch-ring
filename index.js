@@ -26,17 +26,34 @@
 // Pure helpers are exported so they can be unit-tested without the network.
 
 import readline from "node:readline";
-import { readFileSync } from "node:fs";
-import { pathToFileURL } from "node:url";
+import { readFileSync, realpathSync } from "node:fs";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 // ---------------------------------------------------------------- logging
 
 // stdout is the JSON-RPC channel — diagnostics must go to stderr only.
-export const log = (...a) => process.stderr.write(`[websearch-ring] ${a.join(" ")}\n`);
+export const log = (...a) => {
+  try {
+    process.stderr.write(`[websearch-ring] ${a.join(" ")}\n`);
+  } catch {
+    /* ignore broken stderr pipe */
+  }
+};
 const noop = () => {};
+
+// Truncate without splitting a UTF-16 surrogate pair.
+function sliceChars(s, n) {
+  const str = String(s ?? "");
+  if (str.length <= n) return str;
+  if (n <= 0) return "";
+  const code = str.charCodeAt(n - 1);
+  if (code >= 0xd800 && code <= 0xdbff) return str.slice(0, n - 1);
+  return str.slice(0, n);
+}
+
 const shorten = (s, n = 60) => {
   const t = String(s ?? "");
-  return t.length > n ? `${t.slice(0, n)}…` : t;
+  return t.length > n ? `${sliceChars(t, n)}…` : t;
 };
 
 // ---------------------------------------------------------------- version
@@ -84,7 +101,8 @@ export function parseIntegerVar(name, raw, spec) {
       error: `${name}=${JSON.stringify(String(raw))} is not a valid number: expected an integer between ${spec.min} and ${spec.max} (received ${JSON.stringify(text)}).`,
     };
   }
-  const value = Number(text);
+  const rawValue = Number(text);
+  const value = rawValue === 0 ? 0 : rawValue;
   if (!Number.isSafeInteger(value) || value < spec.min || value > spec.max) {
     return {
       name,
@@ -136,10 +154,23 @@ export function parseConfig(env = process.env) {
     vendors = known.length ? known : DEFAULT_VENDORS.slice();
   }
 
-  const ua = env.WEBSEARCH_UA && String(env.WEBSEARCH_UA).trim() ? String(env.WEBSEARCH_UA) : DEFAULT_UA;
-  sources.WEBSEARCH_UA = ua === DEFAULT_UA ? "default" : "env";
-  const exaApiKey = env.EXA_API_KEY && String(env.EXA_API_KEY).trim() ? String(env.EXA_API_KEY) : null;
-  const tavilyApiKey = env.TAVILY_API_KEY && String(env.TAVILY_API_KEY).trim() ? String(env.TAVILY_API_KEY) : null;
+  const parseHeaderString = (name, fallback = null) => {
+    const raw = env[name];
+    if (raw === undefined || raw === null) return { value: fallback, source: "default" };
+    const trimmed = String(raw).trim();
+    if (!trimmed) return { value: fallback, source: "default" };
+    if (/[\r\n]/.test(trimmed)) {
+      errors.push(`${name} contains newline characters (CR/LF), which are invalid in HTTP headers.`);
+      return { value: fallback, source: "invalid" };
+    }
+    return { value: trimmed, source: "env" };
+  };
+
+  const uaParsed = parseHeaderString("WEBSEARCH_UA", DEFAULT_UA);
+  const ua = uaParsed.value;
+  sources.WEBSEARCH_UA = uaParsed.source;
+  const exaApiKey = parseHeaderString("EXA_API_KEY", null).value;
+  const tavilyApiKey = parseHeaderString("TAVILY_API_KEY", null).value;
 
   return {
     vendors,
@@ -187,9 +218,15 @@ export function codePointToString(cp) {
   }
 }
 
-export function decodeEntities(s) {
-  return String(s ?? "")
-    .replace(/<[^>]+>/g, "")
+const HTML_BLOCK_TAG_RE = /<\/?(?:p|div|br|li|ul|ol|tr|td|th|h[1-6]|blockquote|section|article|header|footer|pre)\b[^>]*>/gi;
+const HTML_TAG_RE = /<!--[\s\S]*?-->|<\/?[a-zA-Z][a-zA-Z0-9:-]*(?:\s[^<>]*?)?\/?>/g;
+
+export function decodeEntities(s, { stripTags = true } = {}) {
+  let out = String(s ?? "");
+  if (stripTags) {
+    out = out.replace(HTML_BLOCK_TAG_RE, " ").replace(HTML_TAG_RE, "");
+  }
+  return out
     .replace(/&#x([0-9a-f]+);/gi, (m, hex) => codePointToString(parseInt(hex, 16)) ?? m)
     .replace(/&#(\d+);/g, (m, dec) => codePointToString(Number(dec)) ?? m)
     .replace(/&([a-z]+);/gi, (m, name) => NAMED_ENTITIES[name.toLowerCase()] ?? m)
@@ -197,9 +234,9 @@ export function decodeEntities(s) {
     .trim();
 }
 
-export function clampSnippet(s, n = 400) {
-  const clean = decodeEntities(s);
-  return clean.length > n ? `${clean.slice(0, n)}…` : clean;
+export function clampSnippet(s, n = 400, opts) {
+  const clean = decodeEntities(s, opts);
+  return clean.length > n ? `${sliceChars(clean, n)}…` : clean;
 }
 
 // ---------------------------------------------------------------- http
@@ -208,41 +245,84 @@ export const TIMEOUT_ERROR = "timeout";
 
 // Hard cap on a single upstream response body. An abnormal or compromised
 // upstream must not be able to exhaust memory (and it bounds the cost of the
-// regex-based Bing parser below).
+// Bing parser below).
 export const MAX_BODY_BYTES = 5 * 1024 * 1024;
 
-export async function readBody(res, maxBytes = MAX_BODY_BYTES) {
-  const len = Number(res.headers?.get?.("content-length"));
-  if (Number.isFinite(len) && len > maxBytes) {
-    throw new Error(`response body too large: content-length ${len} > ${maxBytes}`);
+async function cancelBody(res) {
+  try {
+    await res?.body?.cancel?.();
+  } catch {
+    /* best-effort stream cleanup */
   }
-  if (typeof res.text === "function") {
-    const body = await res.text();
-    if (body.length > maxBytes) throw new Error(`response body too large: ${body.length} > ${maxBytes} chars`);
-    if (body === "" && typeof res.json === "function") {
-      try { return JSON.stringify(await res.json()); } catch { /* fall through */ }
+}
+
+export async function readBody(res, maxBytes = MAX_BODY_BYTES, { signal } = {}) {
+  const rawLen = res.headers?.get?.("content-length");
+  if (rawLen !== undefined && rawLen !== null && String(rawLen).trim() !== "") {
+    const len = Number(rawLen);
+    if (Number.isFinite(len) && len > maxBytes) {
+      await cancelBody(res);
+      throw new Error(`response body too large: content-length ${len} > ${maxBytes}`);
     }
-    return body;
   }
-  // Streaming fallback for real fetch Responses. A stub response with only
-  // json() (e.g. in tests) must still work; a body-less stub returns "".
-  if (res.body == null) {
-    if (typeof res.json === "function") return JSON.stringify(await res.json());
+  try {
+    // Prefer streaming reads for real fetch() Responses so oversized chunked
+    // bodies are cut off incrementally without buffering everything in memory.
+    const reader = res.body?.getReader?.();
+    if (reader) {
+      const chunks = [];
+      let total = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > maxBytes) {
+            await reader.cancel().catch(noop);
+            throw new Error(`response body too large: > ${maxBytes} bytes`);
+          }
+          chunks.push(value);
+        }
+      } catch (err) {
+        await reader.cancel().catch(noop);
+        throw err;
+      }
+      const buf = Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)));
+      return buf.toString("utf8");
+    }
+    // Fallback for body-less test stubs that only implement text() / json().
+    if (typeof res.text === "function") {
+      const body = await res.text();
+      if (Buffer.byteLength(body, "utf8") > maxBytes) {
+        throw new Error(`response body too large: ${Buffer.byteLength(body, "utf8")} > ${maxBytes} bytes`);
+      }
+      if (body === "" && typeof res.json === "function") {
+        try {
+          const jsonText = JSON.stringify(await res.json());
+          if (Buffer.byteLength(jsonText, "utf8") > maxBytes) {
+            throw new Error(`response body too large: ${Buffer.byteLength(jsonText, "utf8")} > ${maxBytes} bytes`);
+          }
+          return jsonText;
+        } catch (err) {
+          if (/response body too large/.test(err?.message || "")) throw err;
+          /* fall through */
+        }
+      }
+      return body;
+    }
+    if (typeof res.json === "function") {
+      const jsonText = JSON.stringify(await res.json());
+      if (Buffer.byteLength(jsonText, "utf8") > maxBytes) {
+        throw new Error(`response body too large: ${Buffer.byteLength(jsonText, "utf8")} > ${maxBytes} bytes`);
+      }
+      return jsonText;
+    }
     return "";
+  } catch (err) {
+    if (signal?.aborted) throw new CancelledError();
+    if (err?.name === "TimeoutError" || err?.name === "AbortError") throw new Error(TIMEOUT_ERROR);
+    throw err;
   }
-  const reader = res.body?.getReader?.();
-  if (!reader) return "";
-  const chunks = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) throw new Error(`response body too large: > ${maxBytes} bytes`);
-    chunks.push(value);
-  }
-  const buf = Buffer.concat(chunks.map((c) => Buffer.from(c)));
-  return buf.toString("utf8");
 }
 
 export class CancelledError extends Error {
@@ -267,9 +347,18 @@ export function buildRequestSignal(timeoutMs, external) {
   const timeout = AbortSignal.timeout(timeoutMs);
   if (!external) return timeout;
   if (external.aborted) return external;
+  if (typeof AbortSignal.any === "function") return AbortSignal.any([timeout, external]);
   const merged = new AbortController();
-  timeout.addEventListener("abort", () => merged.abort(timeout.reason), { once: true });
-  external.addEventListener("abort", () => merged.abort(external.reason), { once: true });
+  const onTimeout = () => {
+    external.removeEventListener("abort", onExternal);
+    merged.abort(timeout.reason);
+  };
+  const onExternal = () => {
+    timeout.removeEventListener("abort", onTimeout);
+    merged.abort(external.reason);
+  };
+  timeout.addEventListener("abort", onTimeout, { once: true });
+  external.addEventListener("abort", onExternal, { once: true });
   return merged.signal;
 }
 
@@ -312,6 +401,17 @@ export function extractExaText(body) {
   const trimmed = raw.trim();
   if (!trimmed) return { text: null, format: "empty", detail: "response body is empty" };
 
+  const inspectParsed = (parsed, format) => {
+    const rpc = parsed?.error?.message;
+    if (rpc) return { text: null, format, detail: `upstream JSON-RPC error: ${rpc}` };
+    const text = firstContentText(parsed);
+    if (parsed?.result?.isError === true) {
+      return { text: null, format, detail: `upstream tool error: ${shorten(text || "unknown error", 160)}` };
+    }
+    if (text) return { text, format };
+    return null;
+  };
+
   if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
     let parsed;
     try {
@@ -319,16 +419,16 @@ export function extractExaText(body) {
     } catch (err) {
       return { text: null, format: "json", detail: `body starts like JSON but does not parse: ${err.message}` };
     }
-    const text = firstContentText(parsed);
-    if (text) return { text, format: "json" };
-    const rpc = parsed?.error?.message;
-    return {
-      text: null,
-      format: "json",
-      detail: rpc ? `upstream JSON-RPC error: ${rpc}` : "JSON body has no result.content[0].text",
-    };
+    return (
+      inspectParsed(parsed, "json") || {
+        text: null,
+        format: "json",
+        detail: "JSON body has no result.content[0].text",
+      }
+    );
   }
 
+  let lastError = null;
   for (const line of trimmed.split(/\r?\n/)) {
     const frame = /^data:\s?(.*)$/.exec(line.trim());
     if (!frame) continue;
@@ -336,48 +436,52 @@ export function extractExaText(body) {
     if (!payload || payload === "[DONE]") continue;
     try {
       const parsed = JSON.parse(payload);
-      const text = firstContentText(parsed);
-      if (text) return { text, format: "sse" };
+      const outcome = inspectParsed(parsed, "sse");
+      if (!outcome) continue;
+      if (outcome.text) return outcome;
+      lastError = outcome;
     } catch {
       /* not a JSON frame; keep scanning */
     }
   }
+  if (lastError) return lastError;
   return { text: null, format: "sse", detail: "no SSE data frame contained result.content[0].text" };
 }
 
-export function parseExaItems(text) {
+export function parseExaItems(text, count) {
   const items = [];
-  for (const block of String(text).split(/\n-{3,}\n/)) {
+  for (const block of String(text).split(/\r?\n-{3,}\r?\n/)) {
     const url_ = /^URL:\s*(.+)$/m.exec(block);
     if (!url_) continue;
     const title = /^Title:\s*(.+)$/m.exec(block);
-    const published = /^Published:\s*(.+)$/m.exec(block);
-    const body_ = block.replace(/^(Title|URL|Published|Author):.*$/gm, "").replace(/^Highlights:\s*$/m, "").trim();
+    const published = /^Published(?:\s+Date)?:\s*(.+)$/m.exec(block);
+    const body_ = block
+      .replace(/^(Title|URL|Published(?:\s+Date)?|Author):.*$/gm, "")
+      .replace(/^(Highlights|Text):\s*$/gm, "")
+      .trim();
     const worth = (v) => (v && v.trim().toUpperCase() !== "N/A" ? v.trim() : null);
     // Exa often reports Title: N/A; fall back to the first real line of the body.
     const fallbackTitle = body_
-      .split("\n")
+      .split(/\r?\n/)
       .map((l) => l.replace(/^#+\s*/, "").replace(/^\.\.\.$/, "").trim())
       .find(Boolean);
     items.push({
-      title: decodeEntities(worth(title?.[1]) || fallbackTitle || url_[1]),
+      title: decodeEntities(worth(title?.[1]) || fallbackTitle || url_[1], { stripTags: false }),
       url: url_[1].trim(),
-      snippet: clampSnippet(body_),
+      snippet: clampSnippet(body_, 400, { stripTags: false }),
       date: worth(published?.[1]) ?? undefined,
     });
+    if (Number.isInteger(count) && count > 0 && items.length >= count) break;
   }
   return items;
 }
 
 export async function exa(query, count, ctx = {}) {
-  // The key travels in a header (not the URL) so it never lands in upstream
-  // access logs; the query param is kept as a fallback for endpoints that
-  // only understand `?exaApiKey=`.
-  const url = ctx.exaApiKey
-    ? `https://mcp.exa.ai/mcp?exaApiKey=${encodeURIComponent(ctx.exaApiKey)}`
-    : "https://mcp.exa.ai/mcp";
+  // Send the API key in the `x-api-key` header only (never in the URL query
+  // string) so credentials cannot leak into upstream, proxy, or CDN access logs.
+  const url = "https://mcp.exa.ai/mcp";
   const headers = { "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
-  if (ctx.exaApiKey) headers["X-Exa-Api-Key"] = ctx.exaApiKey;
+  if (ctx.exaApiKey) headers["x-api-key"] = ctx.exaApiKey;
   const res = await http(
     url,
     {
@@ -395,8 +499,11 @@ export async function exa(query, count, ctx = {}) {
     },
     ctx,
   );
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const body = await readBody(res);
+  if (!res.ok) {
+    await cancelBody(res);
+    throw new Error(`HTTP ${res.status}`);
+  }
+  const body = await readBody(res, MAX_BODY_BYTES, { signal: ctx.signal });
   const { text, format, detail } = extractExaText(body);
   const contentType = res.headers?.get?.("content-type") || "unknown";
   if (!text) {
@@ -405,22 +512,26 @@ export async function exa(query, count, ctx = {}) {
     );
   }
 
-  const items = parseExaItems(text);
+  const items = parseExaItems(text, count);
   if (items.length) return items;
 
   // Exa reports throttling and other refusals as a 200 with a prose body, so
   // surface those as failures and let the ring move on to the next vendor.
   if (RATE_LIMIT_RE.test(text)) throw new Error("rate limited");
-  return [{ title: "Exa result", url: "", snippet: clampSnippet(text, 1200) }];
+  return [{ title: "Exa result", url: "", snippet: clampSnippet(text, 1200, { stripTags: false }) }];
 }
 
-export function parseTavilyResults(data) {
-  return (data?.results || []).map((r) => ({
-    title: decodeEntities(r.title || r.url || ""),
-    url: r.url || "",
-    snippet: clampSnippet(r.content || ""),
-    score: typeof r.score === "number" ? Number(r.score.toFixed(3)) : undefined,
-  }));
+export function parseTavilyResults(data, count) {
+  const rawResults = Array.isArray(data?.results) ? data.results : [];
+  const items = rawResults
+    .filter((r) => r && typeof r === "object")
+    .map((r) => ({
+      title: decodeEntities(r.title || r.url || ""),
+      url: typeof r.url === "string" ? r.url : "",
+      snippet: clampSnippet(r.content || ""),
+      score: typeof r.score === "number" && Number.isFinite(r.score) ? Number(r.score.toFixed(3)) : undefined,
+    }));
+  return Number.isInteger(count) && count > 0 ? items.slice(0, count) : items;
 }
 
 export async function tavily(query, count, ctx = {}) {
@@ -432,14 +543,18 @@ export async function tavily(query, count, ctx = {}) {
     { method: "POST", headers, body: JSON.stringify({ query, max_results: count }) },
     ctx,
   );
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  if (!res.ok) {
+    await cancelBody(res);
+    throw new Error(`HTTP ${res.status}`);
+  }
   let data;
   try {
-    data = JSON.parse(await readBody(res));
+    data = JSON.parse(await readBody(res, MAX_BODY_BYTES, { signal: ctx.signal }));
   } catch (err) {
+    if (isCancelled(err, ctx.signal) || err?.message === TIMEOUT_ERROR) throw err;
     throw new Error(`invalid JSON from upstream: ${err.message}`);
   }
-  const items = parseTavilyResults(data);
+  const items = parseTavilyResults(data, count);
   if (!items.length) throw new Error("no results");
   return items;
 }
@@ -447,27 +562,61 @@ export async function tavily(query, count, ctx = {}) {
 // Bing wraps some result links in a redirect; recover the real target.
 export function decodeBingUrl(href) {
   if (!href) return null;
-  const m = /[?&]u=a1([^&]+)/.exec(href);
+  // Unescape HTML attribute ampersands before parsing query params so
+  // `...&amp;u=a1...` and normal multi-param URLs both decode cleanly.
+  const cleanHref = String(href)
+    .replace(/&(?:amp|#0*38|#x0*26);/gi, "&")
+    .trim();
+  const m = /[?&]u=a1([^&]+)/.exec(cleanHref);
   if (m) {
     try {
       let b64 = decodeURIComponent(m[1]).replace(/-/g, "+").replace(/_/g, "/");
       while (b64.length % 4) b64 += "=";
-      return Buffer.from(b64, "base64").toString("utf8");
+      const decoded = Buffer.from(b64, "base64").toString("utf8");
+      if (/^https?:\/\//i.test(decoded)) return decoded;
     } catch {
       /* fall through to the raw href */
     }
   }
-  return href.startsWith("http") ? href : null;
+  return /^https?:\/\//i.test(cleanHref) ? cleanHref : null;
+}
+
+// Extract balanced <li class="...b_algo...">...</li> blocks so multi-class
+// result items and nested sitelink <ul><li> lists do not break parsing.
+function extractBingBlocks(html) {
+  const src = String(html ?? "");
+  const blocks = [];
+  const startRe = /<li\b[^>]*\bclass=["'][^"']*\bb_algo\b[^"']*["'][^>]*>/gi;
+  const liTagRe = /<\/?li\b[^>]*>/gi;
+  let match;
+  while ((match = startRe.exec(src)) !== null) {
+    const start = match.index;
+    liTagRe.lastIndex = startRe.lastIndex;
+    let depth = 1;
+    let end = src.length;
+    let tag;
+    while ((tag = liTagRe.exec(src)) !== null) {
+      if (tag[0].startsWith("</")) depth -= 1;
+      else depth += 1;
+      if (depth === 0) {
+        end = liTagRe.lastIndex;
+        break;
+      }
+    }
+    blocks.push(src.slice(start, end));
+    startRe.lastIndex = end;
+  }
+  return blocks;
 }
 
 export function parseBingResults(html, count) {
   const items = [];
-  for (const block of String(html).match(/<li class="b_algo"[\s\S]*?<\/li>/g) || []) {
-    const link = /<h2[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/.exec(block);
+  for (const block of extractBingBlocks(html)) {
+    const link = /<h2[^>]*>\s*<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i.exec(block);
     if (!link) continue;
     const url_ = decodeBingUrl(link[1]);
     if (!url_) continue;
-    const snippet = /<p[^>]*>([\s\S]*?)<\/p>/.exec(block);
+    const snippet = /<p[^>]*>([\s\S]*?)<\/p>/i.exec(block);
     items.push({
       title: decodeEntities(link[2]),
       url: url_,
@@ -484,8 +633,11 @@ export async function bing(query, count, ctx = {}) {
     { headers: { "User-Agent": ctx.ua || DEFAULT_UA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8" } },
     ctx,
   );
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const html = await readBody(res);
+  if (!res.ok) {
+    await cancelBody(res);
+    throw new Error(`HTTP ${res.status}`);
+  }
+  const html = await readBody(res, MAX_BODY_BYTES, { signal: ctx.signal });
   const items = parseBingResults(html, count);
   if (!items.length) throw new Error("no results (page layout may have changed)");
   return items;
@@ -502,7 +654,8 @@ export const REGISTRY = { exa, tavily, bing };
 export function createCache({ ttlMs = 0, maxEntries = 512, now = Date.now, log: logger = noop } = {}) {
   const entries = new Map();
   const counters = { hits: 0, misses: 0, expired: 0, evictions: 0, swept: 0 };
-  const enabled = Number.isInteger(ttlMs) && ttlMs > 0;
+  const cap = Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : 0;
+  const enabled = Number.isInteger(ttlMs) && ttlMs > 0 && cap > 0;
 
   function get(key) {
     if (!enabled) return null;
@@ -524,18 +677,6 @@ export function createCache({ ttlMs = 0, maxEntries = 512, now = Date.now, log: 
     return hit.value;
   }
 
-  function set(key, value) {
-    if (!enabled) return;
-    if (entries.has(key)) entries.delete(key);
-    entries.set(key, { value, expiresAt: now() + ttlMs });
-    while (entries.size > maxEntries) {
-      const oldest = entries.keys().next().value;
-      entries.delete(oldest);
-      counters.evictions += 1;
-      logger(`cache full — evicted least-recently-used query (size ${entries.size}/${maxEntries})`);
-    }
-  }
-
   function sweep() {
     if (!enabled) return 0;
     const t = now();
@@ -550,9 +691,34 @@ export function createCache({ ttlMs = 0, maxEntries = 512, now = Date.now, log: 
     return removed;
   }
 
-  const stats = () => ({ size: entries.size, max: maxEntries, ttlMs, enabled, ...counters });
+  function set(key, value) {
+    if (!enabled) return;
+    if (entries.has(key)) entries.delete(key);
+    else if (entries.size >= cap) sweep();
+    entries.set(key, { value, expiresAt: now() + ttlMs });
+    while (entries.size > cap) {
+      const oldest = entries.keys().next().value;
+      entries.delete(oldest);
+      counters.evictions += 1;
+      logger(`cache full — evicted least-recently-used query (size ${entries.size}/${cap})`);
+    }
+  }
 
-  return { get, set, sweep, stats, has: (k) => entries.has(k), clear: () => entries.clear() };
+  function has(key) {
+    if (!enabled) return false;
+    const hit = entries.get(key);
+    if (!hit) return false;
+    if (now() > hit.expiresAt) {
+      entries.delete(key);
+      counters.expired += 1;
+      return false;
+    }
+    return true;
+  }
+
+  const stats = () => ({ size: entries.size, max: cap, ttlMs, enabled, ...counters });
+
+  return { get, set, sweep, stats, has, clear: () => entries.clear() };
 }
 
 // ---------------------------------------------------------------- engine
@@ -587,19 +753,30 @@ export function createSemaphore(max) {
   const queue = [];
   const tryNext = () => {
     while (active < max && queue.length) {
-      const { resolve } = queue.shift();
+      const waiter = queue.shift();
+      if (waiter.signal && waiter.onAbort) waiter.signal.removeEventListener("abort", waiter.onAbort);
       active += 1;
-      resolve();
+      waiter.resolve();
     }
   };
   return {
-    acquire() {
+    acquire(signal) {
+      if (signal?.aborted) return Promise.reject(new CancelledError());
       if (active < max) {
         active += 1;
         return Promise.resolve();
       }
-      return new Promise((resolve) => {
-        queue.push({ resolve });
+      return new Promise((resolve, reject) => {
+        const waiter = { resolve, reject, signal, onAbort: null };
+        if (signal) {
+          waiter.onAbort = () => {
+            const idx = queue.indexOf(waiter);
+            if (idx >= 0) queue.splice(idx, 1);
+            reject(new CancelledError());
+          };
+          signal.addEventListener("abort", waiter.onAbort, { once: true });
+        }
+        queue.push(waiter);
       });
     },
     release() {
@@ -632,7 +809,13 @@ export function createSearchEngine({
   const vendorCtx = { timeoutMs, exaApiKey, tavilyApiKey, ua, fetchImpl };
 
   async function runSearch(query, count, signal) {
-    await sem.acquire();
+    if (signal?.aborted) throw new CancelledError();
+    if (sem.active >= maxInflight) {
+      logger(
+        `concurrency limit reached (${maxInflight} in flight, ${sem.queued + 1} queued) — queueing "${shorten(query)}"`,
+      );
+    }
+    await sem.acquire(signal);
     try {
       const key = cacheKey(query, count);
       const attempts = [];
@@ -664,7 +847,8 @@ export function createSearchEngine({
     }
   }
 
-  async function search(query, count, { signal } = {}) {
+  async function search(query, count, { signal, _retried = false } = {}) {
+    if (signal?.aborted) throw new CancelledError();
     const key = cacheKey(query, count);
 
     const cached = cache.get(key);
@@ -700,14 +884,6 @@ export function createSearchEngine({
     }
     entry.waiters += 1;
 
-    // Bounded concurrency: when the ring is saturated, queue the new query and
-    // surface a hint on stderr instead of piling more upstream requests on.
-    if (sem.active >= maxInflight) {
-      logger(
-        `concurrency limit reached (${maxInflight} in flight, ${sem.queued} queued) — queueing "${shorten(query)}"`,
-      );
-    }
-
     try {
       // Waiter-level cancellation: only *this* caller aborts when its own
       // signal fires; the shared request keeps running for other waiters.
@@ -717,12 +893,12 @@ export function createSearchEngine({
       } catch (err) {
         // The shared request died because every waiter left (including possibly
         // this one). If *our* signal did not fire, we were collateral damage:
-        // re-run the search for this caller instead of failing it.
-        if (isCancelled(err) && !signal?.aborted) {
+        // re-run the search once for this caller instead of failing it.
+        if (isCancelled(err) && !signal?.aborted && entry.controller.signal.aborted && !_retried) {
           if (inflight.get(key) === entry) inflight.delete(key);
           // Re-run the whole search() path so the retry is still coalesced and
           // still bounded by the concurrency semaphore.
-          return search(query, count, { signal });
+          return search(query, count, { signal, _retried: true });
         }
         throw err;
       }
@@ -742,17 +918,24 @@ export function createSearchEngine({
 
 // ---------------------------------------------------------------- render
 
+function capText(text, maxChars) {
+  return text.length > maxChars ? `${sliceChars(text, maxChars)}\n\n[TRUNCATED at ${maxChars} chars]` : text;
+}
+
 export function renderResult(result, { query, maxChars = NUMERIC_SPECS.WEBSEARCH_MAX_CHARS.def } = {}) {
   if (!result.vendor) {
     const attempts = result.attempts || [];
     if (!attempts.length) {
-      return [
-        `No search vendor could run for "${query}".`,
-        "No vendor was attempted — WEBSEARCH_VENDORS is empty or selects vendors that do not exist.",
-        `Set WEBSEARCH_VENDORS to a comma-separated list of: ${VENDOR_NAMES.join(", ")}.`,
-      ].join("\n");
+      return capText(
+        [
+          `No search vendor could run for "${query}".`,
+          "No vendor was attempted — WEBSEARCH_VENDORS is empty or selects vendors that do not exist.",
+          `Set WEBSEARCH_VENDORS to a comma-separated list of: ${VENDOR_NAMES.join(", ")}.`,
+        ].join("\n"),
+        maxChars,
+      );
     }
-    return `All search vendors failed for "${query}".\nAttempts:\n- ${attempts.join("\n- ")}`;
+    return capText(`All search vendors failed for "${query}".\nAttempts:\n- ${attempts.join("\n- ")}`, maxChars);
   }
   const lines = [];
   const tag = result.cached ? ", cached" : result.coalesced ? ", shared with a concurrent call" : "";
@@ -768,8 +951,7 @@ export function renderResult(result, { query, maxChars = NUMERIC_SPECS.WEBSEARCH
     if (it.snippet) lines.push(`   ${it.snippet}`);
     lines.push("");
   });
-  const text = lines.join("\n").trim();
-  return text.length > maxChars ? `${text.slice(0, maxChars)}\n\n[TRUNCATED at ${maxChars} chars]` : text;
+  return capText(lines.join("\n").trim(), maxChars);
 }
 
 // ---------------------------------------------------------------- MCP
@@ -843,6 +1025,10 @@ export function jsonRpcError(id, code, message) {
   return { jsonrpc: "2.0", id, error: { code, message } };
 }
 
+export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
+export const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
+const ALLOWED_TOOL_ARGS = new Set(["query", "numResults"]);
+
 export function createMcpHandler({ config, engine, version = VERSION, send, log: logger = noop }) {
   const pendingCalls = new Map(); // JSON-RPC request id -> AbortController
   const serverInfo = { name: "websearch-ring", version };
@@ -869,6 +1055,16 @@ export function createMcpHandler({ config, engine, version = VERSION, send, log:
     const args = params?.arguments;
     if (args !== undefined && (args === null || typeof args !== "object" || Array.isArray(args))) {
       return fail(id, INVALID_PARAMS, `Invalid params: "arguments" must be an object, received ${describeValue(args)}.`);
+    }
+    if (args) {
+      const extra = Object.keys(args).filter((k) => !ALLOWED_TOOL_ARGS.has(k));
+      if (extra.length) {
+        return fail(
+          id,
+          INVALID_PARAMS,
+          `Invalid params: unexpected argument(s) ${extra.map((k) => JSON.stringify(k)).join(", ")}. Allowed arguments: query, numResults.`,
+        );
+      }
     }
     const rawQuery = args?.query;
     if (typeof rawQuery !== "string" || !rawQuery.trim()) {
@@ -908,16 +1104,27 @@ export function createMcpHandler({ config, engine, version = VERSION, send, log:
     const { id, method, params } = msg || {};
     const isNotification = id === undefined || id === null;
 
+    if (typeof method !== "string" || !method) {
+      if (isNotification) return;
+      return fail(id, INVALID_REQUEST, `Invalid Request: "method" must be a non-empty string, received ${describeValue(method)}.`);
+    }
+
     switch (method) {
-      case "initialize":
+      case "initialize": {
+        if (isNotification) return;
+        const requested = typeof params?.protocolVersion === "string" ? params.protocolVersion : null;
+        const protocolVersion =
+          requested && SUPPORTED_PROTOCOL_VERSIONS.includes(requested) ? requested : DEFAULT_PROTOCOL_VERSION;
         return ok(id, {
-          protocolVersion: params?.protocolVersion || "2024-11-05",
+          protocolVersion,
           capabilities: { tools: { listChanged: false } },
           serverInfo,
         });
+      }
 
       case "server/discover":
-        return ok(id, { protocolVersion: "2024-11-05", capabilities: { tools: { listChanged: false } }, serverInfo });
+        if (isNotification) return;
+        return ok(id, { protocolVersion: DEFAULT_PROTOCOL_VERSION, capabilities: { tools: { listChanged: false } }, serverInfo });
 
       case "notifications/initialized":
         return;
@@ -936,9 +1143,11 @@ export function createMcpHandler({ config, engine, version = VERSION, send, log:
       }
 
       case "ping":
+        if (isNotification) return;
         return ok(id, {});
 
       case "tools/list":
+        if (isNotification) return;
         return ok(id, { tools: TOOLS });
 
       case "tools/call":
@@ -968,7 +1177,25 @@ export function createMcpHandler({ config, engine, version = VERSION, send, log:
 
 // ---------------------------------------------------------------- server
 
-export function startServer({ env = process.env, input = process.stdin, output = process.stdout, logger = log } = {}) {
+function ignorePipeError(stream) {
+  if (typeof stream?.on === "function") {
+    stream.on("error", (err) => {
+      if (err?.code === "EPIPE") return;
+      throw err;
+    });
+  }
+}
+
+export function startServer({
+  env = process.env,
+  input = process.stdin,
+  output = process.stdout,
+  logger = log,
+  exitOnClose = input === process.stdin && output === process.stdout,
+} = {}) {
+  ignorePipeError(output);
+  if (exitOnClose) ignorePipeError(process.stderr);
+
   const config = parseConfig(env);
   if (!config.ok) {
     logger("configuration error(s) detected:");
@@ -981,14 +1208,15 @@ export function startServer({ env = process.env, input = process.stdin, output =
   }
 
   const cache = createCache({ ttlMs: config.ttlMs, maxEntries: config.cacheMax, log: logger });
+  let sweepTimer = null;
   if (config.ttlMs > 0) {
     const sweepMs = Math.min(Math.max(Math.floor(config.ttlMs / 4), 1000), 60_000);
-    const timer = setInterval(() => {
+    sweepTimer = setInterval(() => {
       const removed = cache.sweep();
       if (removed) logger(`cache sweep removed ${removed} expired entries (entries ${cache.stats().size}/${config.cacheMax})`);
     }, sweepMs);
     // Never keep the process alive just to sweep the cache.
-    timer.unref?.();
+    sweepTimer.unref?.();
   }
 
   const engine = createSearchEngine({
@@ -1001,11 +1229,20 @@ export function startServer({ env = process.env, input = process.stdin, output =
     maxInflight: config.maxInflight,
     log: logger,
   });
+
+  const writeFrame = (m) => {
+    try {
+      output.write(`${JSON.stringify(m)}\n`);
+    } catch (err) {
+      if (err?.code !== "EPIPE") throw err;
+    }
+  };
+
   const handler = createMcpHandler({
     config,
     engine,
     version: VERSION,
-    send: (m) => output.write(`${JSON.stringify(m)}\n`),
+    send: writeFrame,
     log: logger,
   });
 
@@ -1020,12 +1257,12 @@ export function startServer({ env = process.env, input = process.stdin, output =
       msg = JSON.parse(trimmed);
     } catch {
       logger("unparsable input line — replying with a JSON-RPC parse error");
-      output.write(`${JSON.stringify(jsonRpcError(null, PARSE_ERROR, "Parse error: invalid JSON"))}\n`);
+      writeFrame(jsonRpcError(null, PARSE_ERROR, "Parse error: invalid JSON"));
       return;
     }
     if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
       logger("input line is not a JSON-RPC object — replying with an invalid-request error");
-      output.write(`${JSON.stringify(jsonRpcError(null, INVALID_REQUEST, "Invalid Request: expected a JSON-RPC object"))}\n`);
+      writeFrame(jsonRpcError(null, INVALID_REQUEST, "Invalid Request: expected a JSON-RPC object"));
       return;
     }
     const task = handler
@@ -1033,33 +1270,67 @@ export function startServer({ env = process.env, input = process.stdin, output =
       .catch((err) => {
         logger(`handler error: ${err?.stack || err}`);
         if (msg?.id !== undefined && msg?.id !== null) {
-          output.write(`${JSON.stringify(jsonRpcError(msg.id, INTERNAL_ERROR, String(err?.message || err)))}\n`);
+          writeFrame(jsonRpcError(msg.id, INTERNAL_ERROR, String(err?.message || err)));
         }
       })
       .finally(() => pending.delete(task));
     pending.add(task);
   });
 
+  let closed = false;
+  const finishClose = async () => {
+    if (sweepTimer) {
+      clearInterval(sweepTimer);
+      sweepTimer = null;
+    }
+    await Promise.allSettled([...pending]);
+    if (exitOnClose) await shutdown();
+  };
+
   // Clients that pipe input and close stdin immediately (`... | node index.js`)
   // still need their replies flushed, so wait for in-flight handlers instead of
   // exiting (or aborting) at once.
   rl.on("close", () => {
-    Promise.allSettled([...pending]).then(() => shutdown());
+    if (closed) return;
+    closed = true;
+    finishClose();
   });
 
+  async function close({ abort = false } = {}) {
+    if (abort) handler.abortAll("server closed");
+    if (!closed) {
+      closed = true;
+      rl.close();
+    }
+    await finishClose();
+  }
+
   logger(`ready — vendors: ${config.vendors.join(" -> ")}`);
-  return { config, cache, engine, handler };
+  return { config, cache, engine, handler, close };
 }
 
 // process.exit() while libuv still has a closing socket/DNS handle trips
 // "Assertion failed: !(handle->flags & UV_HANDLE_CLOSING)" (uv_async_send) on
 // Windows, so shut down gracefully: close the fetch dispatcher's keep-alive
 // sockets, then let the event loop drain on its own.
-async function shutdown({ exitCode = 0, backstopMs = 2000 } = {}) {
+async function shutdown({ exitCode = 0, closeTimeoutMs = 500, backstopMs = 2000 } = {}) {
   process.exitCode = exitCode;
   try {
     const dispatcher = globalThis[Symbol.for("undici.globalDispatcher.1")];
-    if (dispatcher && typeof dispatcher.close === "function") await dispatcher.close();
+    if (dispatcher && typeof dispatcher.close === "function") {
+      let timer;
+      const closed = await Promise.race([
+        dispatcher.close().then(() => true),
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(false), closeTimeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+      clearTimeout(timer);
+      if (!closed && typeof dispatcher.destroy === "function") {
+        await dispatcher.destroy().catch(noop);
+      }
+    }
   } catch {
     /* keep-alive sockets are best-effort: never block the shutdown */
   }
@@ -1069,11 +1340,18 @@ async function shutdown({ exitCode = 0, backstopMs = 2000 } = {}) {
 }
 
 // Start only when executed directly: importing this module (tests, embedding)
-// must never spawn the stdio server.
+// must never spawn the stdio server. Resolves symlinks (for npm bin / npx) and
+// normalizes case on Windows so drive/folder casing mismatches still match.
 export function isDirectInvocation(argv1 = process.argv[1], metaUrl = import.meta.url) {
   if (!argv1) return false;
+  const same = (a, b) => (process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b);
   try {
-    return pathToFileURL(argv1).href === metaUrl;
+    const targetPath = fileURLToPath(metaUrl);
+    try {
+      return same(realpathSync(argv1), realpathSync(targetPath));
+    } catch {
+      return same(pathToFileURL(argv1).href, metaUrl);
+    }
   } catch {
     return false;
   }

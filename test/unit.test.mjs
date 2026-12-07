@@ -5,8 +5,16 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
+import { PassThrough } from "node:stream";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import {
+  DEFAULT_PROTOCOL_VERSION,
+  INVALID_REQUEST,
   NUMERIC_SPECS,
+  SUPPORTED_PROTOCOL_VERSIONS,
   VENDOR_NAMES,
   VERSION,
   MAX_BODY_BYTES,
@@ -40,6 +48,7 @@ import {
   parseTavilyResults,
   readPackageVersion,
   renderResult,
+  startServer,
   isDirectInvocation,
   invokedDirectly,
   TIMEOUT_ERROR,
@@ -868,7 +877,7 @@ test("readBody: caps upstream bodies (content-length and streaming)", async () =
   await assert.rejects(() => readBody(huge), /response body too large/);
 });
 
-test("exa: the API key is sent as a header AND in the URL (header-first, URL fallback)", async () => {
+test("exa: the API key is sent in the x-api-key header only (never in the URL)", async () => {
   let seenUrl;
   let seenHeaders;
   const ok = makeRes({ body: contentFrame(EXA_TEXT, "json") });
@@ -880,8 +889,8 @@ test("exa: the API key is sent as a header AND in the URL (header-first, URL fal
       return ok;
     },
   });
-  assert.match(seenUrl, /exaApiKey=secret-key/, "URL fallback must be kept");
-  assert.equal(seenHeaders["X-Exa-Api-Key"], "secret-key", "key must also travel in a header");
+  assert.equal(seenUrl, "https://mcp.exa.ai/mcp", "API key must never travel in the URL");
+  assert.equal(seenHeaders["x-api-key"], "secret-key", "key must travel in x-api-key header");
 
   // keyless: no header, no query param
   let keylessHeaders;
@@ -892,7 +901,7 @@ test("exa: the API key is sent as a header AND in the URL (header-first, URL fal
       return ok;
     },
   });
-  assert.equal(keylessHeaders["X-Exa-Api-Key"], undefined);
+  assert.equal(keylessHeaders["x-api-key"], undefined);
 });
 
 test("semaphore: bounds concurrency, queues the excess, and drains in FIFO order", async () => {
@@ -973,4 +982,319 @@ test("G8: importing index.js has no side effects", () => {
   const selfUrl = new URL("../index.js", import.meta.url);
   assert.equal(isDirectInvocation(fileURLToPath(selfUrl), selfUrl.href), true);
   assert.equal(isDirectInvocation("C:\\elsewhere\\index.js", selfUrl.href), false);
+});
+
+// ------------------------------------------------------------------ v1.2.3 hardening tests
+
+test("readBody: streams real fetch Responses incrementally and cancels on oversize", async () => {
+  let chunksPulled = 0;
+  let cancelled = false;
+  const stream = new ReadableStream({
+    pull(controller) {
+      chunksPulled += 1;
+      controller.enqueue(new Uint8Array(64).fill(97));
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const realRes = new Response(stream);
+  assert.equal(typeof realRes.text, "function", "real Response has text() — streaming must still take precedence");
+  await assert.rejects(() => readBody(realRes, 100), /response body too large: > 100 bytes/);
+  assert.equal(cancelled, true, "oversized stream must be cancelled");
+  assert.equal(chunksPulled, 2, "must stop reading immediately once cap is crossed");
+
+  // Timeout / abort errors during body read normalize to TIMEOUT_ERROR / CancelledError
+  const timeoutStream = new ReadableStream({
+    pull() {
+      throw Object.assign(new Error("timed out"), { name: "TimeoutError" });
+    },
+  });
+  await assert.rejects(() => readBody(new Response(timeoutStream)), { message: TIMEOUT_ERROR });
+
+  const ac = new AbortController();
+  ac.abort();
+  const abortStream = new ReadableStream({
+    pull() {
+      throw Object.assign(new Error("aborted"), { name: "AbortError" });
+    },
+  });
+  await assert.rejects(() => readBody(new Response(abortStream), 100, { signal: ac.signal }), (e) => isCancelled(e));
+});
+
+test("vendors: non-2xx responses cancel their body streams to avoid leaking sockets", async () => {
+  for (const [fn, name] of [[exa, "exa"], [tavily, "tavily"], [bing, "bing"]]) {
+    let cancelled = false;
+    const res = {
+      ok: false,
+      status: 503,
+      headers: { get: () => null },
+      body: { cancel: async () => { cancelled = true; } },
+    };
+    await assert.rejects(() => fn("q", 3, { fetchImpl: async () => res }), /HTTP 503/, name);
+    assert.equal(cancelled, true, `${name} must cancel non-2xx response body`);
+  }
+});
+
+test("exa: MCP isError=true and SSE JSON-RPC errors trigger failover instead of caching", async () => {
+  const jsonErr = JSON.stringify({
+    jsonrpc: "2.0",
+    id: 1,
+    result: { isError: true, content: [{ type: "text", text: "Invalid API key" }] },
+  });
+  const parsedJson = extractExaText(jsonErr);
+  assert.equal(parsedJson.text, null);
+  assert.match(parsedJson.detail, /upstream tool error: Invalid API key/);
+
+  const sseToolErr = sse({
+    jsonrpc: "2.0",
+    id: 1,
+    result: { isError: true, content: [{ type: "text", text: "Upstream boom" }] },
+  });
+  assert.match(extractExaText(sseToolErr).detail, /upstream tool error: Upstream boom/);
+
+  const sseRpcErr = sse({ jsonrpc: "2.0", id: 1, error: { code: -32000, message: "Bad request" } });
+  assert.match(extractExaText(sseRpcErr).detail, /upstream JSON-RPC error: Bad request/);
+
+  const cache = createCache({ ttlMs: 60_000, maxEntries: 8 });
+  const engine = createSearchEngine({
+    cache,
+    vendors: ["exa", "tavily"],
+    fetchImpl: async (url) => {
+      if (url.includes("exa")) return makeRes({ body: jsonErr });
+      return makeRes({ payload: { results: [{ title: "Fallback", url: "https://t.test", content: "ok" }] } });
+    },
+  });
+  const res = await engine.search("q", 3);
+  assert.equal(res.vendor, "tavily", "exa isError must fail over to tavily");
+  assert.match(res.attempts[0], /upstream tool error: Invalid API key/);
+});
+
+test("exa & entities: preserves angle brackets in plain text, handles CRLF and count cap", () => {
+  assert.equal(decodeEntities("if a < b and c > d"), "if a < b and c > d");
+  assert.equal(decodeEntities("<p>foo</p><p>bar</p>"), "foo bar");
+
+  const crlf = [
+    "Title: C++ std::vector<int> &amp; React <Suspense>",
+    "URL: https://cpp.test/1",
+    "Published Date: 2025-05-01",
+    "Text:",
+    "Use std::vector<int> when a < b and c > d.",
+    "---",
+    "Title: Second",
+    "URL: https://cpp.test/2",
+    "Body two",
+  ].join("\r\n");
+  const all = parseExaItems(crlf);
+  assert.equal(all.length, 2);
+  assert.equal(all[0].title, "C++ std::vector<int> & React <Suspense>");
+  assert.equal(all[0].date, "2025-05-01");
+  assert.match(all[0].snippet, /std::vector<int> when a < b and c > d/);
+  assert.equal(parseExaItems(crlf, 1).length, 1);
+});
+
+test("bing: decodes HTML-escaped &amp;u=a1 redirect links, multi-class b_algo, and nested lists", () => {
+  const target = "https://example.com/a?x=1&y=2";
+  const b64 = Buffer.from(target, "utf8").toString("base64url");
+  const htmlEscapedHref = `https://cn.bing.com/ck/a?!&amp;&amp;p=abc&amp;u=a1${b64}&amp;ntb=1`;
+  assert.equal(decodeBingUrl(htmlEscapedHref), target);
+  assert.equal(decodeBingUrl("https://example.com/p?a=1&amp;b=2"), "https://example.com/p?a=1&b=2");
+
+  // Non-http base64 payload (e.g. javascript:) must be rejected
+  const jsPayload = Buffer.from("javascript:alert(1)", "utf8").toString("base64url");
+  assert.equal(decodeBingUrl(`https://cn.bing.com/ck/a?u=a1${jsPayload}`), `https://cn.bing.com/ck/a?u=a1${jsPayload}`);
+
+  const html = [
+    `<ol id="b_results">`,
+    `<li class="b_algo b_vtl_deeplinks">`,
+    `<h2><a href="${htmlEscapedHref}">Nested &amp; Multi</a></h2>`,
+    `<ul><li><a href="https://sub.test">Sub</a></li></ul>`,
+    `<div class="b_caption"><p>Real snippet after nested list</p></div>`,
+    `</li>`,
+    `<li class="b_algo"><h2><a href="https://two.test">Two</a></h2><p>Second</p></li>`,
+    `</ol>`,
+  ].join("");
+  const items = parseBingResults(html, 5);
+  assert.equal(items.length, 2);
+  assert.equal(items[0].url, target);
+  assert.equal(items[0].title, "Nested & Multi");
+  assert.equal(items[0].snippet, "Real snippet after nested list");
+  assert.equal(items[1].url, "https://two.test");
+});
+
+test("tavily: tolerates malformed results arrays, null entries, and enforces count", () => {
+  assert.deepEqual(parseTavilyResults({ results: "not-an-array" }), []);
+  const items = parseTavilyResults(
+    { results: [null, { title: "A", url: "https://a.test", content: "c1" }, { title: "B", url: "https://b.test", content: "c2" }] },
+    1,
+  );
+  assert.equal(items.length, 1);
+  assert.equal(items[0].title, "A");
+});
+
+test("config: trims header strings, rejects embedded newlines, normalizes -0", () => {
+  const trimmed = parseConfig({
+    EXA_API_KEY: "  exa-secret  \n",
+    TAVILY_API_KEY: "\ttav-secret ",
+    WEBSEARCH_UA: " CustomUA/1.0 ",
+    WEBSEARCH_TTL_MS: "-0",
+  });
+  assert.equal(trimmed.ok, true);
+  assert.equal(trimmed.exaApiKey, "exa-secret");
+  assert.equal(trimmed.tavilyApiKey, "tav-secret");
+  assert.equal(trimmed.ua, "CustomUA/1.0");
+  assert.equal(Object.is(trimmed.ttlMs, 0), true);
+
+  const badHeader = parseConfig({ EXA_API_KEY: "line1\nline2", WEBSEARCH_UA: "ua\r\ninjected" });
+  assert.equal(badHeader.ok, false);
+  assert.equal(badHeader.errors.length, 2);
+  assert.match(badHeader.errors[0], /WEBSEARCH_UA.*newline/);
+  assert.match(badHeader.errors[1], /EXA_API_KEY.*newline/);
+});
+
+test("cache: sweeps expired entries before evicting still-valid LRU entries", () => {
+  let clock = 1000;
+  const cache = createCache({ ttlMs: 1000, maxEntries: 2, now: () => clock });
+  cache.set("A", "valA"); // expires at 2000
+  clock = 1500;
+  cache.set("B", "valB"); // expires at 2500
+  clock = 1900;
+  assert.equal(cache.get("A"), "valA"); // refreshes A to tail; order is [B, A]
+  clock = 2100; // A is now expired (2100 > 2000), B is still valid (2100 <= 2500)
+  assert.equal(cache.has("A"), false);
+  cache.set("C", "valC"); // must sweep expired A instead of evicting valid B
+  assert.equal(cache.get("B"), "valB", "still-valid B must not be evicted while A is expired");
+  assert.equal(cache.get("C"), "valC");
+  assert.equal(cache.stats().evictions, 0);
+});
+
+test("semaphore & engine: queued abort exits queue, no false limit log, pre-aborted short-circuits", async () => {
+  const sem = createSemaphore(1);
+  await sem.acquire();
+  const ac = new AbortController();
+  const queued = sem.acquire(ac.signal);
+  assert.equal(sem.queued, 1);
+  ac.abort();
+  await assert.rejects(queued, (e) => isCancelled(e));
+  assert.equal(sem.queued, 0, "aborted waiter must be removed from queue immediately");
+  sem.release();
+
+  // Exact maxInflight concurrent requests (0 queued) must NOT log concurrency limit reached
+  const logs = [];
+  const engine = createSearchEngine({
+    cache: createCache({ ttlMs: 60_000, maxEntries: 8 }),
+    vendors: ["exa"],
+    maxInflight: 2,
+    registry: {
+      exa: async (q) => {
+        await new Promise((r) => setTimeout(r, 15));
+        return [{ title: q, url: "", snippet: "" }];
+      },
+    },
+    log: (m) => logs.push(m),
+  });
+  await Promise.all([engine.search("a", 1), engine.search("b", 1)]);
+  assert.equal(logs.some((l) => /concurrency limit reached/.test(l)), false);
+
+  // Pre-aborted signal must not hit cache or start upstream
+  const preAborted = new AbortController();
+  preAborted.abort();
+  await assert.rejects(() => engine.search("a", 1, { signal: preAborted.signal }), (e) => isCancelled(e));
+
+  // Vendor throwing CancelledError without controller abort must NOT recurse infinitely
+  let boomCalls = 0;
+  const badVendorEngine = createSearchEngine({
+    cache: createCache({ ttlMs: 0, maxEntries: 2 }),
+    vendors: ["exa"],
+    registry: {
+      exa: async () => {
+        boomCalls += 1;
+        throw new CancelledError("bogus vendor cancel");
+      },
+    },
+  });
+  await assert.rejects(() => badVendorEngine.search("x", 1), (e) => isCancelled(e));
+  assert.equal(boomCalls, 1, "must not recurse infinitely when vendor throws CancelledError");
+});
+
+test("render: caps failure text at maxChars and never splits UTF-16 surrogate pairs", () => {
+  const emoji = "😀".repeat(10); // 20 UTF-16 code units
+  const cut = renderResult(
+    { vendor: null, items: [], attempts: [`exa: ${emoji}`] },
+    { query: "q", maxChars: 45 },
+  );
+  assert.match(cut, /\[TRUNCATED at 45 chars\]$/);
+  const head = cut.split("\n\n[TRUNCATED")[0];
+  const lastCode = head.charCodeAt(head.length - 1);
+  assert.equal(lastCode >= 0xd800 && lastCode <= 0xdbff, false, "must not end on a lone high surrogate");
+});
+
+test("handler: strict JSON-RPC validation, additionalProperties, notifications, protocolVersion", async () => {
+  const { sent, send, log } = collect();
+  const handler = createMcpHandler({
+    config: baseConfig(),
+    engine: stubEngine(async () => ({ vendor: "exa", items: [], attempts: [] })),
+    send,
+    log,
+  });
+
+  // Missing / non-string method → -32600 Invalid Request
+  await callHandler(handler, { jsonrpc: "2.0", id: 1 });
+  assert.equal(sent[0].error.code, INVALID_REQUEST);
+  await callHandler(handler, { jsonrpc: "2.0", id: 2, method: 123 });
+  assert.equal(sent[1].error.code, INVALID_REQUEST);
+
+  // Unknown tool arguments rejected (matches additionalProperties: false)
+  await toolsCall(handler, 3, { query: "hi", limit: 5 });
+  assert.equal(sent[2].error.code, INVALID_PARAMS);
+  assert.match(sent[2].error.message, /unexpected argument\(s\) "limit"/);
+
+  // Protocol version negotiation: supported version echoed, unsupported falls back
+  await callHandler(handler, { jsonrpc: "2.0", id: 4, method: "initialize", params: { protocolVersion: SUPPORTED_PROTOCOL_VERSIONS[0] } });
+  assert.equal(sent[3].result.protocolVersion, SUPPORTED_PROTOCOL_VERSIONS[0]);
+  await callHandler(handler, { jsonrpc: "2.0", id: 5, method: "initialize", params: { protocolVersion: "9999-01-01" } });
+  assert.equal(sent[4].result.protocolVersion, DEFAULT_PROTOCOL_VERSION);
+
+  // Notifications without id must never produce responses even for ping/tools/list/initialize
+  const countBefore = sent.length;
+  await callHandler(handler, { jsonrpc: "2.0", method: "ping" });
+  await callHandler(handler, { jsonrpc: "2.0", method: "tools/list" });
+  await callHandler(handler, { jsonrpc: "2.0", method: "initialize" });
+  assert.equal(sent.length, countBefore);
+});
+
+test("isDirectInvocation: matches symlinks and Windows path case", () => {
+  const selfUrl = new URL("../index.js", import.meta.url);
+  const selfPath = fileURLToPath(selfUrl);
+  if (process.platform === "win32") {
+    assert.equal(isDirectInvocation(selfPath.toLowerCase(), selfUrl.href), true);
+    assert.equal(isDirectInvocation(selfPath.toUpperCase(), selfUrl.href), true);
+  }
+  const dir = mkdtempSync(join(tmpdir(), "websearch-ring-link-"));
+  const linkPath = join(dir, "websearch-ring-bin.js");
+  try {
+    try {
+      symlinkSync(selfPath, linkPath);
+    } catch {
+      // Unprivileged Windows environments without Developer Mode may disallow file symlinks
+      return;
+    }
+    assert.equal(isDirectInvocation(linkPath, selfUrl.href), true, "symlink invocation must be recognized");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("startServer: embedded custom streams flush replies and clean up without exiting process", async () => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const chunks = [];
+  output.on("data", (c) => chunks.push(c.toString()));
+  const srv = startServer({ env: {}, input, output, logger: () => {} });
+  input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" })}\n`);
+  input.end();
+  await srv.close();
+  const parsed = JSON.parse(chunks.join("").trim());
+  assert.equal(parsed.id, 1);
+  assert.deepEqual(parsed.result, {});
 });

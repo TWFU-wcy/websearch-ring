@@ -4,6 +4,78 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.3] - 2026-12-07
+
+Full codebase audit & hardening release.
+
+### Fixed
+
+- **Streaming body cap now actually runs on real `fetch()` `Response` objects.**
+  `readBody()` previously checked `typeof res.text === "function"` before
+  `res.body?.getReader?.()`, causing real HTTP responses to buffer the entire
+  body in memory before checking the 5 MB limit. Streaming reads now take
+  precedence, cancel the stream immediately on overflow, and normalize body-read
+  timeouts/aborts into `timeout` / `CancelledError`. Non-2xx responses also
+  cancel their body streams to avoid leaking undici sockets.
+- **Exa API key is now sent in the `x-api-key` header only (never in the URL).**
+  Removes `?exaApiKey=` from the request URL so credentials cannot land in
+  upstream, proxy, or CDN access logs.
+- **Exa MCP `isError: true` and SSE JSON-RPC errors now fail over properly.**
+  Previously an upstream tool error with `isError: true` fell through to the
+  prose fallback and was cached as a successful result for 20 minutes.
+- **Bing HTML parsing fixed for real-world pages.** `decodeBingUrl()` now
+  unescapes `&amp;` before matching `u=a1` redirect payloads and validates that
+  decoded targets use `http(s)://`. `parseBingResults()` now extracts balanced
+  `<li class="...b_algo...">` blocks, supporting multi-class items and nested
+  sitelink `<ul><li>` lists without truncating `<p>` snippets.
+- **Plain-text angle brackets are no longer stripped from Exa results.**
+  `decodeEntities()` now separates HTML block tags with spaces, only strips
+  valid HTML tags (preserving expressions like `if a < b and c > d`), and
+  Exa results decode entities with `stripTags: false` so generics/JSX such as
+  `std::vector<int>` and `<Suspense>` survive intact.
+- **`isDirectInvocation()` now works via npm `bin` symlinks (`npx`) and
+  Windows path casing differences.** Resolves `realpathSync` and compares
+  case-insensitively on `win32`.
+- **Concurrency, semaphore, and cancellation edge cases.**
+  - `createSemaphore().acquire(signal)` removes aborted waiters from the queue
+    immediately instead of leaving phantom entries queued.
+  - `concurrency limit reached` no longer falsely logs for the `maxInflight`-th
+    active request (`0 queued`) or for coalesced waiters.
+  - `search()` short-circuits immediately when passed an already-aborted signal
+    and guards collateral-damage retries with `entry.controller.signal.aborted`
+    and a single-retry cap.
+  - `buildRequestSignal()` uses native `AbortSignal.any()` when available
+    (Node >= 20.3) and detaches listeners on Node 18 fallback.
+  - `shutdown()` bounds `dispatcher.close()` with a 500 ms fallback to
+    `dispatcher.destroy()`, avoiding multi-second stalls on aborted offline
+    connections.
+- **Cache eviction prefers sweeping expired entries before evicting live LRU
+  entries**, and `cache.has()` now respects entry expiration.
+- **Config header sanitization.** `EXA_API_KEY`, `TAVILY_API_KEY`, and
+  `WEBSEARCH_UA` are now trimmed and validated against embedded CR/LF newlines;
+  `-0` numeric values normalize to `0`.
+- **MCP / JSON-RPC strictness and safe embedding.**
+  - Rejects unknown `tools/call` arguments (`-32602`), matching the declared
+    `additionalProperties: false` schema.
+  - Returns `-32600 Invalid Request` when `method` is missing or not a string.
+  - Suppresses replies for notification-form `initialize`, `server/discover`,
+    `ping`, and `tools/list` messages.
+  - Negotiates `protocolVersion` against `SUPPORTED_PROTOCOL_VERSIONS`.
+  - Ignores `EPIPE` errors on closed stdout/stderr pipes.
+  - `startServer()` returns `close()`, clears its sweep timer on close, and only
+    exits the process when bound to stdio (safe for embedded custom streams).
+- **Render & parser hardening.** Truncation avoids splitting UTF-16 surrogate
+  pairs and also caps total-failure output at `maxChars`; `parseExaItems()`
+  handles CRLF, `Published Date:`, `Text:`, and result count caps;
+  `parseTavilyResults()` guards non-array `results` and `null` elements.
+
+### Changed
+
+- CI matrix now tests Ubuntu (Node 18, 20, 22) and Windows (Node 20).
+- `package.json` `"files"` trims published tarball contents to runtime files
+  (`index.js`, `README.md`, `CHANGELOG.md`, `LICENSE`).
+- Expanded deterministic test suite from 53 to 66 tests.
+
 ## [1.2.0] - 2026-10-16
 
 Security/robustness hardening pass from a full source review.
@@ -117,5 +189,7 @@ cache growth, and a test suite that actually asserts.
   failover, per-vendor timeout, TTL cache, identical-request coalescing,
   `via`/`attempts` transparency, single-file zero-dependency stdio MCP server.
 
+[1.2.3]: https://github.com/TWFU-wcy/websearch-ring/releases/tag/v1.2.3
+[1.2.0]: https://github.com/TWFU-wcy/websearch-ring/releases/tag/v1.2.0
 [1.1.0]: https://github.com/TWFU-wcy/websearch-ring/releases/tag/v1.1.0
 [1.0.0]: https://github.com/TWFU-wcy/websearch-ring/releases/tag/v1.0.0
