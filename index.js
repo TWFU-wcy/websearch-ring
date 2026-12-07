@@ -5,15 +5,21 @@
 // Works in any MCP client (MiMo Desktop, Hermes, Claude Code, Cursor, ...).
 //
 // Env (all optional):
-//   WEBSEARCH_VENDORS     comma list, default "exa,tavily,bing"
-//   WEBSEARCH_TIMEOUT_MS  per-vendor timeout in ms, default 12000
-//   WEBSEARCH_MAX_CHARS   result text cap in chars, default 12000
-//   WEBSEARCH_TTL_MS      cache TTL in ms, default 1200000 (0 disables)
-//   WEBSEARCH_CACHE_MAX   max cached queries (LRU-evicted), default 512
-//   WEBSEARCH_MAX_INFLIGHT max concurrent vendor requests (excess queue), default 16
-//   EXA_API_KEY           optional; keyless public endpoint used when unset
-//   TAVILY_API_KEY        optional; keyless access mode used when unset
-//   WEBSEARCH_UA          User-Agent for the Bing vendor
+//   WEBSEARCH_VENDORS           comma list of exa,tavily,bing,duckduckgo,searxng,brave; default "exa,tavily,bing"
+//   WEBSEARCH_TIMEOUT_MS        per-vendor timeout in ms, default 12000
+//   WEBSEARCH_MAX_CHARS         result text cap in chars, default 12000
+//   WEBSEARCH_TTL_MS            cache TTL in ms, default 1200000 (0 disables)
+//   WEBSEARCH_CACHE_MAX         max cached queries (LRU-evicted), default 512
+//   WEBSEARCH_MAX_INFLIGHT      max concurrent vendor requests (excess queue), default 16
+//   WEBSEARCH_COOLDOWN_MS       per-vendor cooldown in ms after tripping breaker, default 60000 (0 disables)
+//   WEBSEARCH_FAILURE_THRESHOLD consecutive failures before cooldown, default 2
+//   WEBSEARCH_BING_HOST         Bing hostname, default "cn.bing.com"
+//   WEBSEARCH_LANG              Accept-Language header, default "zh-CN,zh;q=0.9,en;q=0.8"
+//   EXA_API_KEY                 optional; keyless public endpoint used when unset
+//   TAVILY_API_KEY              optional; keyless access mode used when unset
+//   SEARXNG_URL                 optional self-hosted SearXNG base URL (http/https)
+//   BRAVE_API_KEY               optional Brave Search API key (sent via X-Subscription-Token)
+//   WEBSEARCH_UA                User-Agent for HTML/HTTP vendors
 //
 // Numeric env values are validated strictly. A bad value is a configuration
 // error that is surfaced to the caller verbatim — it never degrades into the
@@ -73,10 +79,22 @@ export const VERSION = readPackageVersion();
 
 // ---------------------------------------------------------------- config
 
-export const VENDOR_NAMES = ["exa", "tavily", "bing"];
+export const VENDOR_NAMES = ["exa", "tavily", "bing", "duckduckgo", "searxng", "brave"];
 export const DEFAULT_VENDORS = ["exa", "tavily", "bing"];
+export const DEFAULT_BING_HOST = "cn.bing.com";
+export const DEFAULT_LANG = "zh-CN,zh;q=0.9,en;q=0.8";
 export const DEFAULT_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+const DOMAIN_RE = /^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+export function isValidDomain(raw) {
+  if (typeof raw !== "string") return false;
+  const host = raw.trim().toLowerCase();
+  if (!DOMAIN_RE.test(host)) return false;
+  const tld = host.slice(host.lastIndexOf(".") + 1);
+  return /[a-z]/.test(tld);
+}
 
 // min/max are inclusive; `def` is also the value used when the variable is
 // unset, empty/whitespace-only, or invalid (invalid additionally records an
@@ -87,6 +105,8 @@ export const NUMERIC_SPECS = {
   WEBSEARCH_TTL_MS: { def: 1200000, min: 0, max: 2592000000 },
   WEBSEARCH_CACHE_MAX: { def: 512, min: 1, max: 100000 },
   WEBSEARCH_MAX_INFLIGHT: { def: 16, min: 1, max: 256 },
+  WEBSEARCH_COOLDOWN_MS: { def: 60000, min: 0, max: 3600000 },
+  WEBSEARCH_FAILURE_THRESHOLD: { def: 2, min: 1, max: 20 },
 };
 
 export function parseIntegerVar(name, raw, spec) {
@@ -166,11 +186,70 @@ export function parseConfig(env = process.env) {
     return { value: trimmed, source: "env" };
   };
 
+  const parseOptionalHttpUrl = (name) => {
+    const raw = env[name];
+    if (raw === undefined || raw === null) return { value: null, source: "default" };
+    const trimmed = String(raw).trim();
+    if (!trimmed) return { value: null, source: "default" };
+    if (/[\r\n]/.test(trimmed)) {
+      errors.push(`${name} contains newline characters (CR/LF).`);
+      return { value: null, source: "invalid" };
+    }
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      errors.push(`${name}=${JSON.stringify(String(raw))} is not a valid URL: expected an http:// or https:// URL.`);
+      return { value: null, source: "invalid" };
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      errors.push(
+        `${name}=${JSON.stringify(String(raw))} has unsupported protocol ${JSON.stringify(parsed.protocol)}: expected http: or https:.`,
+      );
+      return { value: null, source: "invalid" };
+    }
+    if (!parsed.hostname) {
+      errors.push(`${name}=${JSON.stringify(String(raw))} is missing a hostname.`);
+      return { value: null, source: "invalid" };
+    }
+    return { value: trimmed.replace(/\/+$/, ""), source: "env" };
+  };
+
+  const parseHostnameVar = (name, fallback) => {
+    const raw = env[name];
+    if (raw === undefined || raw === null) return { value: fallback, source: "default" };
+    const trimmed = String(raw).trim().toLowerCase();
+    if (!trimmed) return { value: fallback, source: "default" };
+    if (!isValidDomain(trimmed)) {
+      errors.push(
+        `${name}=${JSON.stringify(String(raw))} is not a valid hostname: expected a bare domain like ${JSON.stringify(fallback)} without scheme, path, or whitespace.`,
+      );
+      return { value: fallback, source: "invalid" };
+    }
+    return { value: trimmed, source: "env" };
+  };
+
   const uaParsed = parseHeaderString("WEBSEARCH_UA", DEFAULT_UA);
   const ua = uaParsed.value;
   sources.WEBSEARCH_UA = uaParsed.source;
+
+  const bingHostParsed = parseHostnameVar("WEBSEARCH_BING_HOST", DEFAULT_BING_HOST);
+  const bingHost = bingHostParsed.value;
+  sources.WEBSEARCH_BING_HOST = bingHostParsed.source;
+
+  const langParsed = parseHeaderString("WEBSEARCH_LANG", DEFAULT_LANG);
+  const lang = langParsed.value;
+  sources.WEBSEARCH_LANG = langParsed.source;
+
+  const searxngParsed = parseOptionalHttpUrl("SEARXNG_URL");
+  const searxngUrl = searxngParsed.value;
+  sources.SEARXNG_URL = searxngParsed.source;
+
   const exaApiKey = parseHeaderString("EXA_API_KEY", null).value;
   const tavilyApiKey = parseHeaderString("TAVILY_API_KEY", null).value;
+  const braveParsed = parseHeaderString("BRAVE_API_KEY", null);
+  const braveApiKey = braveParsed.value;
+  sources.BRAVE_API_KEY = braveParsed.source;
 
   return {
     vendors,
@@ -179,9 +258,15 @@ export function parseConfig(env = process.env) {
     ttlMs: numbers.WEBSEARCH_TTL_MS,
     cacheMax: numbers.WEBSEARCH_CACHE_MAX,
     maxInflight: numbers.WEBSEARCH_MAX_INFLIGHT,
+    cooldownMs: numbers.WEBSEARCH_COOLDOWN_MS,
+    failureThreshold: numbers.WEBSEARCH_FAILURE_THRESHOLD,
+    bingHost,
+    lang,
+    searxngUrl,
     ua,
     exaApiKey,
     tavilyApiKey,
+    braveApiKey,
     sources,
     errors,
     ok: errors.length === 0,
@@ -389,6 +474,37 @@ export async function http(url, options = {}, ctx = {}) {
 const RATE_LIMIT_RE =
   /rate limit|rate-limit|quota (?:exhausted|exceeded)|too many requests|usage limit|create your own .{0,18}api key|sign up for a free api key/i;
 
+export function isRateLimitError(err) {
+  const msg = String(err?.message || err || "");
+  return /\b429\b/i.test(msg) || RATE_LIMIT_RE.test(msg);
+}
+
+const RECENCY_DAYS = { day: 1, week: 7, month: 30, year: 365 };
+const BING_RECENCY = { day: 'ex1:"ez1"', week: 'ex1:"ez2"', month: 'ex1:"ez3"' };
+const DDG_RECENCY = { day: "d", week: "w", month: "m", year: "y" };
+const BRAVE_RECENCY = { day: "pd", week: "pw", month: "pm", year: "py" };
+
+export function applyDomainFiltersToQuery(query, filters) {
+  const base = String(query ?? "");
+  if (!filters || typeof filters !== "object") return base;
+  const parts = [base];
+  const inc = Array.isArray(filters.includeDomains)
+    ? filters.includeDomains.map((d) => String(d).trim().toLowerCase()).filter(Boolean)
+    : [];
+  const exc = Array.isArray(filters.excludeDomains)
+    ? filters.excludeDomains.map((d) => String(d).trim().toLowerCase()).filter(Boolean)
+    : [];
+  if (inc.length === 1) {
+    parts.push(`site:${inc[0]}`);
+  } else if (inc.length > 1) {
+    parts.push(`(${inc.map((d) => `site:${d}`).join(" OR ")})`);
+  }
+  for (const d of exc) {
+    parts.push(`-site:${d}`);
+  }
+  return parts.join(" ");
+}
+
 const firstContentText = (parsed) => {
   const t = parsed?.result?.content?.[0]?.text;
   return typeof t === "string" && t.trim() ? t : null;
@@ -482,6 +598,13 @@ export async function exa(query, count, ctx = {}) {
   const url = "https://mcp.exa.ai/mcp";
   const headers = { "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
   if (ctx.exaApiKey) headers["x-api-key"] = ctx.exaApiKey;
+  const exaArgs = { query, type: "auto", numResults: count, livecrawl: "fallback" };
+  if (ctx.filters?.includeDomains?.length) exaArgs.includeDomains = ctx.filters.includeDomains;
+  if (ctx.filters?.excludeDomains?.length) exaArgs.excludeDomains = ctx.filters.excludeDomains;
+  if (ctx.filters?.recency && RECENCY_DAYS[ctx.filters.recency]) {
+    const nowFn = typeof ctx.now === "function" ? ctx.now : Date.now;
+    exaArgs.startPublishedDate = new Date(nowFn() - RECENCY_DAYS[ctx.filters.recency] * 86_400_000).toISOString();
+  }
   const res = await http(
     url,
     {
@@ -493,7 +616,7 @@ export async function exa(query, count, ctx = {}) {
         method: "tools/call",
         params: {
           name: "web_search_exa",
-          arguments: { query, type: "auto", numResults: count, livecrawl: "fallback" },
+          arguments: exaArgs,
         },
       }),
     },
@@ -538,9 +661,13 @@ export async function tavily(query, count, ctx = {}) {
   const headers = { "Content-Type": "application/json" };
   if (ctx.tavilyApiKey) headers.Authorization = `Bearer ${ctx.tavilyApiKey}`;
   else headers["X-Tavily-Access-Mode"] = "keyless";
+  const payload = { query, max_results: count };
+  if (ctx.filters?.includeDomains?.length) payload.include_domains = ctx.filters.includeDomains;
+  if (ctx.filters?.excludeDomains?.length) payload.exclude_domains = ctx.filters.excludeDomains;
+  if (ctx.filters?.recency) payload.time_range = ctx.filters.recency;
   const res = await http(
     "https://api.tavily.com/search",
-    { method: "POST", headers, body: JSON.stringify({ query, max_results: count }) },
+    { method: "POST", headers, body: JSON.stringify(payload) },
     ctx,
   );
   if (!res.ok) {
@@ -628,9 +755,16 @@ export function parseBingResults(html, count) {
 }
 
 export async function bing(query, count, ctx = {}) {
+  const host = ctx.bingHost ? String(ctx.bingHost).trim().toLowerCase() : DEFAULT_BING_HOST;
+  if (!isValidDomain(host)) {
+    throw new Error(`invalid WEBSEARCH_BING_HOST: ${host}`);
+  }
+  const q = applyDomainFiltersToQuery(query, ctx.filters);
+  const freshness = ctx.filters?.recency ? BING_RECENCY[ctx.filters.recency] : null;
+  const url = `https://${host}/search?q=${encodeURIComponent(q)}${freshness ? `&filters=${encodeURIComponent(freshness)}` : ""}`;
   const res = await http(
-    `https://cn.bing.com/search?q=${encodeURIComponent(query)}`,
-    { headers: { "User-Agent": ctx.ua || DEFAULT_UA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8" } },
+    url,
+    { headers: { "User-Agent": ctx.ua || DEFAULT_UA, "Accept-Language": ctx.lang || DEFAULT_LANG } },
     ctx,
   );
   if (!res.ok) {
@@ -643,7 +777,256 @@ export async function bing(query, count, ctx = {}) {
   return items;
 }
 
-export const REGISTRY = { exa, tavily, bing };
+// DuckDuckGo HTML redirects result links through `//duckduckgo.com/l/?uddg=...`.
+export function decodeDdgUrl(href) {
+  if (!href) return null;
+  const cleanHref = String(href)
+    .replace(/&(?:amp|#0*38|#x0*26);/gi, "&")
+    .trim();
+  if (!cleanHref) return null;
+  const m = /[?&]uddg=([^&]+)/i.exec(cleanHref);
+  if (m) {
+    try {
+      const decoded = decodeURIComponent(m[1]);
+      if (/^https?:\/\//i.test(decoded)) return decoded;
+    } catch {
+      /* malformed percent-encoding */
+    }
+    return null;
+  }
+  return /^https?:\/\//i.test(cleanHref) ? cleanHref : null;
+}
+
+function getHtmlAttr(attrs, name) {
+  const re = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i");
+  const m = re.exec(attrs);
+  return m ? (m[1] ?? m[2] ?? "") : null;
+}
+
+function hasHtmlClass(attrs, className) {
+  const cls = getHtmlAttr(attrs, "class");
+  return cls ? cls.split(/\s+/).includes(className) : false;
+}
+
+function extractDdgBlocks(html) {
+  const src = String(html ?? "");
+  const blocks = [];
+  const startRe = /<div\b([^>]*)>/gi;
+  const divTagRe = /<\/?div\b[^>]*>/gi;
+  let match;
+  while ((match = startRe.exec(src)) !== null) {
+    const cls = getHtmlAttr(match[1], "class");
+    if (!cls) continue;
+    const tokens = cls.split(/\s+/);
+    if (!tokens.includes("result") || tokens.includes("result--ad") || tokens.includes("result--more")) {
+      continue;
+    }
+    const start = match.index;
+    divTagRe.lastIndex = startRe.lastIndex;
+    let depth = 1;
+    let end = src.length;
+    let tag;
+    while ((tag = divTagRe.exec(src)) !== null) {
+      if (tag[0].startsWith("</")) depth -= 1;
+      else depth += 1;
+      if (depth === 0) {
+        end = divTagRe.lastIndex;
+        break;
+      }
+    }
+    blocks.push(src.slice(start, end));
+    startRe.lastIndex = end;
+  }
+  return blocks;
+}
+
+export function parseDuckDuckGoResults(html, count) {
+  const items = [];
+  for (const block of extractDdgBlocks(html)) {
+    let linkHref = null;
+    let linkTitle = "";
+    const anchorRe =
+      /<a\b([^>]*\bclass\s*=\s*(?:"[^"]*\bresult__a\b[^"]*"|'[^']*\bresult__a\b[^']*')[^>]*)>([\s\S]*?)<\/a>/gi;
+    let m;
+    while ((m = anchorRe.exec(block)) !== null) {
+      if (hasHtmlClass(m[1], "result__a")) {
+        linkHref = getHtmlAttr(m[1], "href");
+        linkTitle = m[2];
+        break;
+      }
+    }
+    if (!linkHref) continue;
+    const url_ = decodeDdgUrl(linkHref);
+    if (!url_) continue;
+
+    let snippetHtml = "";
+    const snippetRe =
+      /<(a|div|span|p)\b([^>]*\bclass\s*=\s*(?:"[^"]*\bresult__snippet\b[^"]*"|'[^']*\bresult__snippet\b[^']*')[^>]*)>([\s\S]*?)<\/\1>/gi;
+    while ((m = snippetRe.exec(block)) !== null) {
+      if (hasHtmlClass(m[2], "result__snippet")) {
+        snippetHtml = m[3];
+        break;
+      }
+    }
+    items.push({
+      title: decodeEntities(linkTitle) || url_,
+      url: url_,
+      snippet: clampSnippet(snippetHtml),
+    });
+    if (Number.isInteger(count) && count > 0 && items.length >= count) break;
+  }
+  return items;
+}
+
+export async function duckduckgo(query, count, ctx = {}) {
+  const q = applyDomainFiltersToQuery(query, ctx.filters);
+  const params = new URLSearchParams({ q });
+  const df = ctx.filters?.recency ? DDG_RECENCY[ctx.filters.recency] : null;
+  if (df) params.set("df", df);
+  const res = await http(
+    `https://html.duckduckgo.com/html/?${params.toString()}`,
+    { headers: { "User-Agent": ctx.ua || DEFAULT_UA, "Accept-Language": ctx.lang || DEFAULT_LANG } },
+    ctx,
+  );
+  if (!res.ok) {
+    await cancelBody(res);
+    throw new Error(`HTTP ${res.status}`);
+  }
+  if (res.status === 202) {
+    await cancelBody(res);
+    throw new Error("HTTP 202 (rate limited)");
+  }
+  const html = await readBody(res, MAX_BODY_BYTES, { signal: ctx.signal });
+  const items = parseDuckDuckGoResults(html, count);
+  if (!items.length) throw new Error("no results (page layout may have changed)");
+  return items;
+}
+
+export function parseSearxngResults(data, count) {
+  const rawResults = Array.isArray(data?.results) ? data.results : [];
+  const items = rawResults
+    .filter((r) => r && typeof r === "object")
+    .map((r) => {
+      const url = typeof r.url === "string" ? r.url.trim() : "";
+      const title = decodeEntities(r.title || url || "");
+      if (!title && !url) return null;
+      const date = typeof r.publishedDate === "string" && r.publishedDate.trim() ? r.publishedDate.trim() : undefined;
+      return {
+        title,
+        url,
+        snippet: clampSnippet(r.content || ""),
+        ...(date ? { date } : {}),
+      };
+    })
+    .filter(Boolean);
+  return Number.isInteger(count) && count > 0 ? items.slice(0, count) : items;
+}
+
+export async function searxng(query, count, ctx = {}) {
+  const base = typeof ctx.searxngUrl === "string" ? ctx.searxngUrl.trim().replace(/\/+$/, "") : "";
+  if (!base) throw new Error("SEARXNG_URL is not configured");
+  let parsedBase;
+  try {
+    parsedBase = new URL(base);
+  } catch {
+    throw new Error(`invalid SEARXNG_URL: ${base}`);
+  }
+  if (parsedBase.protocol !== "http:" && parsedBase.protocol !== "https:") {
+    throw new Error(`unsupported SEARXNG_URL protocol: ${parsedBase.protocol}`);
+  }
+  const q = applyDomainFiltersToQuery(query, ctx.filters);
+  const params = new URLSearchParams({ format: "json", q });
+  if (ctx.filters?.recency) params.set("time_range", ctx.filters.recency);
+  const res = await http(
+    `${base}/search?${params.toString()}`,
+    {
+      headers: {
+        Accept: "application/json",
+        "User-Agent": ctx.ua || DEFAULT_UA,
+        "Accept-Language": ctx.lang || DEFAULT_LANG,
+      },
+    },
+    ctx,
+  );
+  if (!res.ok) {
+    await cancelBody(res);
+    throw new Error(`HTTP ${res.status}`);
+  }
+  let data;
+  try {
+    data = JSON.parse(await readBody(res, MAX_BODY_BYTES, { signal: ctx.signal }));
+  } catch (err) {
+    if (isCancelled(err, ctx.signal) || err?.message === TIMEOUT_ERROR) throw err;
+    throw new Error(`invalid JSON from upstream: ${err.message}`);
+  }
+  const items = parseSearxngResults(data, count);
+  if (!items.length) throw new Error("no results");
+  return items;
+}
+
+export function parseBraveResults(data, count) {
+  const rawResults = Array.isArray(data?.web?.results) ? data.web.results : [];
+  const items = rawResults
+    .filter((r) => r && typeof r === "object")
+    .map((r) => {
+      const url = typeof r.url === "string" ? r.url.trim() : "";
+      const title = decodeEntities(r.title || url || "");
+      if (!title && !url) return null;
+      const date =
+        (typeof r.page_age === "string" && r.page_age.trim()) ||
+        (typeof r.age === "string" && r.age.trim()) ||
+        undefined;
+      const desc =
+        typeof r.description === "string" && r.description.trim()
+          ? r.description
+          : Array.isArray(r.extra_snippets) && typeof r.extra_snippets[0] === "string"
+            ? r.extra_snippets[0]
+            : "";
+      return {
+        title,
+        url,
+        snippet: clampSnippet(desc),
+        ...(date ? { date } : {}),
+      };
+    })
+    .filter(Boolean);
+  return Number.isInteger(count) && count > 0 ? items.slice(0, count) : items;
+}
+
+export async function brave(query, count, ctx = {}) {
+  if (!ctx.braveApiKey) throw new Error("BRAVE_API_KEY is not configured");
+  const q = applyDomainFiltersToQuery(query, ctx.filters);
+  const params = new URLSearchParams({ q, count: String(count) });
+  const freshness = ctx.filters?.recency ? BRAVE_RECENCY[ctx.filters.recency] : null;
+  if (freshness) params.set("freshness", freshness);
+  // Send the API key in X-Subscription-Token header only (never in the URL).
+  const res = await http(
+    `https://api.search.brave.com/res/v1/web/search?${params.toString()}`,
+    {
+      headers: {
+        Accept: "application/json",
+        "X-Subscription-Token": ctx.braveApiKey,
+      },
+    },
+    ctx,
+  );
+  if (!res.ok) {
+    await cancelBody(res);
+    throw new Error(`HTTP ${res.status}`);
+  }
+  let data;
+  try {
+    data = JSON.parse(await readBody(res, MAX_BODY_BYTES, { signal: ctx.signal }));
+  } catch (err) {
+    if (isCancelled(err, ctx.signal) || err?.message === TIMEOUT_ERROR) throw err;
+    throw new Error(`invalid JSON from upstream: ${err.message}`);
+  }
+  const items = parseBraveResults(data, count);
+  if (!items.length) throw new Error("no results");
+  return items;
+}
+
+export const REGISTRY = { exa, tavily, bing, duckduckgo, searxng, brave };
 
 // ---------------------------------------------------------------- cache
 
@@ -657,7 +1040,7 @@ export function createCache({ ttlMs = 0, maxEntries = 512, now = Date.now, log: 
   const cap = Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : 0;
   const enabled = Number.isInteger(ttlMs) && ttlMs > 0 && cap > 0;
 
-  function get(key) {
+  function get(key, accept) {
     if (!enabled) return null;
     const hit = entries.get(key);
     if (!hit) {
@@ -670,10 +1053,26 @@ export function createCache({ ttlMs = 0, maxEntries = 512, now = Date.now, log: 
       counters.misses += 1;
       return null;
     }
+    if (typeof accept === "function" && !accept(hit.value)) {
+      counters.misses += 1;
+      return null;
+    }
     // refresh recency (Map preserves insertion order)
     entries.delete(key);
     entries.set(key, hit);
     counters.hits += 1;
+    return hit.value;
+  }
+
+  function peek(key) {
+    if (!enabled) return null;
+    const hit = entries.get(key);
+    if (!hit) return null;
+    if (now() > hit.expiresAt) {
+      entries.delete(key);
+      counters.expired += 1;
+      return null;
+    }
     return hit.value;
   }
 
@@ -718,13 +1117,36 @@ export function createCache({ ttlMs = 0, maxEntries = 512, now = Date.now, log: 
 
   const stats = () => ({ size: entries.size, max: cap, ttlMs, enabled, ...counters });
 
-  return { get, set, sweep, stats, has, clear: () => entries.clear() };
+  return { get, peek, set, sweep, stats, has, clear: () => entries.clear() };
 }
 
 // ---------------------------------------------------------------- engine
 
-export function cacheKey(query, count) {
-  return `${String(query).trim().toLowerCase().replace(/\s+/g, " ")}::${count}`;
+function serializeFilters(filters) {
+  if (!filters || typeof filters !== "object") return "";
+  const parts = [];
+  if (Array.isArray(filters.includeDomains) && filters.includeDomains.length) {
+    const inc = [...new Set(filters.includeDomains.map((d) => String(d).trim().toLowerCase()).filter(Boolean))].sort();
+    if (inc.length) parts.push(`in=${inc.join(",")}`);
+  }
+  if (Array.isArray(filters.excludeDomains) && filters.excludeDomains.length) {
+    const exc = [...new Set(filters.excludeDomains.map((d) => String(d).trim().toLowerCase()).filter(Boolean))].sort();
+    if (exc.length) parts.push(`ex=${exc.join(",")}`);
+  }
+  if (typeof filters.recency === "string" && filters.recency.trim()) {
+    parts.push(`r=${filters.recency.trim().toLowerCase()}`);
+  }
+  return parts.join("|");
+}
+
+export function cacheBaseKey(query, filters) {
+  const normQuery = String(query).trim().toLowerCase().replace(/\s+/g, " ");
+  const filterSig = serializeFilters(filters);
+  return filterSig ? `${normQuery}::${filterSig}` : normQuery;
+}
+
+export function cacheKey(query, count, filters) {
+  return `${cacheBaseKey(query, filters)}::${count}`;
 }
 
 function withAbort(promise, signal) {
@@ -799,16 +1221,91 @@ export function createSearchEngine({
   timeoutMs = NUMERIC_SPECS.WEBSEARCH_TIMEOUT_MS.def,
   exaApiKey = null,
   tavilyApiKey = null,
+  braveApiKey = null,
+  searxngUrl = null,
+  bingHost = DEFAULT_BING_HOST,
+  lang = DEFAULT_LANG,
   ua = DEFAULT_UA,
   fetchImpl,
   maxInflight = NUMERIC_SPECS.WEBSEARCH_MAX_INFLIGHT.def,
+  cooldownMs = NUMERIC_SPECS.WEBSEARCH_COOLDOWN_MS.def,
+  failureThreshold = NUMERIC_SPECS.WEBSEARCH_FAILURE_THRESHOLD.def,
+  now = Date.now,
   log: logger = noop,
 } = {}) {
   const inflight = new Map();
   const sem = createSemaphore(maxInflight);
-  const vendorCtx = { timeoutMs, exaApiKey, tavilyApiKey, ua, fetchImpl };
+  const vendorCtx = { timeoutMs, exaApiKey, tavilyApiKey, braveApiKey, searxngUrl, bingHost, lang, ua, fetchImpl, now };
 
-  async function runSearch(query, count, signal) {
+  // Per-vendor circuit breaker state.
+  const vendorHealth = new Map();
+  const getVendorState = (name) => {
+    let s = vendorHealth.get(name);
+    if (!s) {
+      s = { failures: 0, cooldownUntil: 0, trips: 0, lastError: null };
+      vendorHealth.set(name, s);
+    }
+    return s;
+  };
+  for (const name of vendors) getVendorState(name);
+
+  function orderedVendors() {
+    if (cooldownMs <= 0) return vendors;
+    const t = now();
+    const ready = [];
+    const cooled = [];
+    for (const name of vendors) {
+      const s = getVendorState(name);
+      if (s.cooldownUntil > t) cooled.push(name);
+      else ready.push(name);
+    }
+    return ready.length ? [...ready, ...cooled] : vendors;
+  }
+
+  function recordSuccess(name) {
+    const s = getVendorState(name);
+    const hadCooldown = s.cooldownUntil > 0;
+    s.failures = 0;
+    s.cooldownUntil = 0;
+    s.lastError = null;
+    if (hadCooldown) {
+      logger(`vendor ${name} recovered from cooldown`);
+    }
+  }
+
+  function recordFailure(name, err) {
+    const s = getVendorState(name);
+    const msg = String(err?.message || err || "unknown error");
+    s.failures += 1;
+    s.lastError = msg;
+    const rateLimited = isRateLimitError(err);
+    if (cooldownMs > 0 && (s.failures >= failureThreshold || rateLimited)) {
+      s.cooldownUntil = now() + cooldownMs;
+      s.trips += 1;
+      const reason = rateLimited ? `rate limit (${msg})` : `${s.failures} consecutive failures (${msg})`;
+      logger(`vendor ${name} entering cooldown for ${cooldownMs}ms after ${reason}`);
+    }
+  }
+
+  function vendorHealthSnapshot() {
+    const t = now();
+    const out = {};
+    for (const name of vendors) {
+      const s = getVendorState(name);
+      const coolingDown = cooldownMs > 0 && s.cooldownUntil > t;
+      out[name] = {
+        failures: s.failures,
+        cooldownUntil: s.cooldownUntil,
+        coolingDown,
+        cooldownRemainingMs: coolingDown ? s.cooldownUntil - t : 0,
+        trips: s.trips,
+        lastError: s.lastError,
+      };
+    }
+    return out;
+  }
+
+  async function runSearch(query, count, signal, filters = null) {
     if (signal?.aborted) throw new CancelledError();
     if (sem.active >= maxInflight) {
       logger(
@@ -817,9 +1314,9 @@ export function createSearchEngine({
     }
     await sem.acquire(signal);
     try {
-      const key = cacheKey(query, count);
+      const baseKey = cacheBaseKey(query, filters);
       const attempts = [];
-      for (const name of vendors) {
+      for (const name of orderedVendors()) {
         const vendor = registry[name];
         if (typeof vendor !== "function") {
           logger(`unknown vendor in WEBSEARCH_VENDORS: ${name}`);
@@ -828,47 +1325,64 @@ export function createSearchEngine({
         }
         if (signal?.aborted) throw new CancelledError();
         try {
-          const items = await vendor(query, count, { ...vendorCtx, signal });
+          const ctx = filters ? { ...vendorCtx, signal, filters } : { ...vendorCtx, signal };
+          const items = await vendor(query, count, ctx);
           if (signal?.aborted) throw new CancelledError();
-          const value = { vendor: name, items };
-          cache.set(key, value);
-          logger(`vendor ${name} served "${shorten(query)}" (${items.length} results)`);
-          return { ...value, cached: false, attempts, key };
+          recordSuccess(name);
+          const existing = typeof cache.peek === "function" ? cache.peek(baseKey) : null;
+          const shouldCache =
+            !existing ||
+            items.length >= (existing.items?.length ?? 0) ||
+            count >= (existing.requestedCount ?? 0);
+          if (shouldCache) {
+            cache.set(baseKey, { vendor: name, items, requestedCount: count });
+          }
+          const sliced = Number.isInteger(count) && count > 0 ? items.slice(0, count) : items;
+          logger(`vendor ${name} served "${shorten(query)}" (${sliced.length} results)`);
+          return { vendor: name, items: sliced, cached: false, attempts, key: baseKey };
         } catch (err) {
-          // A cancelled request must not fall through to the next vendor.
+          // A cancelled request must not fall through to the next vendor or trip cooldown.
           if (isCancelled(err, signal)) throw new CancelledError();
+          recordFailure(name, err);
           attempts.push(`${name}: ${err.message}`);
           logger(`vendor ${name} failed (${err.message}), trying next`);
         }
       }
-      return { vendor: null, items: [], cached: false, attempts, key };
+      return { vendor: null, items: [], cached: false, attempts, key: baseKey };
     } finally {
       sem.release();
     }
   }
 
-  async function search(query, count, { signal, _retried = false } = {}) {
+  async function search(query, count, { signal, filters = null, _retried = false } = {}) {
     if (signal?.aborted) throw new CancelledError();
-    const key = cacheKey(query, count);
+    const baseKey = cacheBaseKey(query, filters);
+    const reqKey = cacheKey(query, count, filters);
 
-    const cached = cache.get(key);
+    const canSatisfy = (entry) =>
+      entry &&
+      Array.isArray(entry.items) &&
+      (entry.items.length >= count || (Number.isInteger(entry.requestedCount) && entry.requestedCount >= count));
+    const rawCached = cache.get(baseKey, canSatisfy);
+    const cached = canSatisfy(rawCached) ? rawCached : null;
     if (cached) {
       const { size, max, hits, evictions } = cache.stats();
       logger(`cache hit for "${shorten(query)}" (entries ${size}/${max}, hits ${hits}, evictions ${evictions})`);
       // render() reads result.attempts.length unconditionally; a cache hit never
       // ran the vendor ring, so hand back an empty list rather than undefined.
-      return { ...cached, attempts: [], cached: true, key };
+      const items = Number.isInteger(count) && count > 0 ? cached.items.slice(0, count) : cached.items.slice();
+      return { vendor: cached.vendor, items, attempts: [], cached: true, key: baseKey };
     }
 
     // Identical concurrent calls (subagent fan-outs) share one backend request.
-    let entry = inflight.get(key);
+    let entry = inflight.get(reqKey);
     let owner = false;
     if (!entry) {
       owner = true;
       const controller = new AbortController();
       entry = { controller, waiters: 0, settled: false, promise: null };
-      entry.promise = runSearch(query, count, controller.signal);
-      inflight.set(key, entry);
+      entry.promise = runSearch(query, count, controller.signal, filters);
+      inflight.set(reqKey, entry);
       entry.promise
         .then(
           () => {
@@ -879,7 +1393,7 @@ export function createSearchEngine({
           },
         )
         .finally(() => {
-          if (inflight.get(key) === entry) inflight.delete(key);
+          if (inflight.get(reqKey) === entry) inflight.delete(reqKey);
         });
     }
     entry.waiters += 1;
@@ -895,10 +1409,10 @@ export function createSearchEngine({
         // this one). If *our* signal did not fire, we were collateral damage:
         // re-run the search once for this caller instead of failing it.
         if (isCancelled(err) && !signal?.aborted && entry.controller.signal.aborted && !_retried) {
-          if (inflight.get(key) === entry) inflight.delete(key);
+          if (inflight.get(reqKey) === entry) inflight.delete(reqKey);
           // Re-run the whole search() path so the retry is still coalesced and
           // still bounded by the concurrency semaphore.
-          return search(query, count, { signal, _retried: true });
+          return search(query, count, { signal, filters, _retried: true });
         }
         throw err;
       }
@@ -908,12 +1422,16 @@ export function createSearchEngine({
         // Nobody is waiting any more: stop the shared request so a cancelled
         // search cannot keep running (nor write its result into the cache).
         entry.controller.abort(new CancelledError("no waiters left"));
-        if (inflight.get(key) === entry) inflight.delete(key);
+        if (inflight.get(reqKey) === entry) inflight.delete(reqKey);
       }
     }
   }
 
-  return { search, runSearch, stats: () => ({ ...cache.stats(), inflight: inflight.size }) };
+  return {
+    search,
+    runSearch,
+    stats: () => ({ ...cache.stats(), inflight: inflight.size, vendors: vendorHealthSnapshot() }),
+  };
 }
 
 // ---------------------------------------------------------------- render
@@ -967,12 +1485,20 @@ export const MAX_QUERY_CHARS = 1000;
 export const MIN_NUM_RESULTS = 1;
 export const MAX_NUM_RESULTS = 20;
 export const DEFAULT_NUM_RESULTS = 8;
+export const MAX_FILTER_DOMAINS = 20;
+export const VALID_RECENCY = ["day", "week", "month", "year"];
 
 export const TOOLS = [
   {
     name: TOOL_NAME,
     description:
       "Search the web. Rotates across multiple keyless search backends with automatic failover, so it stays available regardless of which chat model or provider the client uses. Returns titles, URLs and snippets, and reports which backend served the result.",
+    annotations: {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -980,6 +1506,23 @@ export const TOOLS = [
         numResults: {
           type: "integer",
           description: `Number of results to return (default ${DEFAULT_NUM_RESULTS}; non-integers are truncated, values are clamped to ${MIN_NUM_RESULTS}–${MAX_NUM_RESULTS})`,
+        },
+        includeDomains: {
+          type: "array",
+          items: { type: "string" },
+          maxItems: MAX_FILTER_DOMAINS,
+          description: `Optional list of domains to restrict results to (bare hostnames such as "github.com", max ${MAX_FILTER_DOMAINS})`,
+        },
+        excludeDomains: {
+          type: "array",
+          items: { type: "string" },
+          maxItems: MAX_FILTER_DOMAINS,
+          description: `Optional list of domains to exclude from results (bare hostnames such as "example.com", max ${MAX_FILTER_DOMAINS})`,
+        },
+        recency: {
+          type: "string",
+          enum: VALID_RECENCY,
+          description: `Optional time range filter (${VALID_RECENCY.join(", ")})`,
         },
       },
       required: ["query"],
@@ -1021,13 +1564,81 @@ export function parseNumResults(raw) {
   };
 }
 
+function parseDomainList(name, raw) {
+  if (raw === undefined) return { value: [], error: null };
+  if (!Array.isArray(raw)) {
+    return {
+      value: [],
+      error: `Invalid params: "${name}" must be an array of domain names (max ${MAX_FILTER_DOMAINS}), received ${describeValue(raw)}.`,
+    };
+  }
+  if (raw.length > MAX_FILTER_DOMAINS) {
+    return {
+      value: [],
+      error: `Invalid params: "${name}" has ${raw.length} items; the maximum is ${MAX_FILTER_DOMAINS}.`,
+    };
+  }
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    if (typeof item !== "string") {
+      return {
+        value: [],
+        error: `Invalid params: "${name}" entries must be non-empty domain strings, received ${describeValue(item)}.`,
+      };
+    }
+    const norm = item.trim().toLowerCase();
+    if (!isValidDomain(norm)) {
+      return {
+        value: [],
+        error: `Invalid params: "${name}" contains invalid domain ${describeValue(item)}; expected a bare hostname like "example.com" without scheme, path, or whitespace.`,
+      };
+    }
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      out.push(norm);
+    }
+  }
+  return { value: out, error: null };
+}
+
+export function parseSearchFilters(args) {
+  if (!args || typeof args !== "object") {
+    return { value: null, error: null };
+  }
+  const inc = parseDomainList("includeDomains", args.includeDomains);
+  if (inc.error) return { value: null, error: inc.error };
+  const exc = parseDomainList("excludeDomains", args.excludeDomains);
+  if (exc.error) return { value: null, error: exc.error };
+
+  let recency = null;
+  if (args.recency !== undefined) {
+    if (typeof args.recency !== "string" || !VALID_RECENCY.includes(args.recency)) {
+      return {
+        value: null,
+        error: `Invalid params: "recency" must be one of ${VALID_RECENCY.join(", ")}, received ${describeValue(args.recency)}.`,
+      };
+    }
+    recency = args.recency;
+  }
+
+  if (!inc.value.length && !exc.value.length && !recency) {
+    return { value: null, error: null };
+  }
+  const value = {};
+  if (inc.value.length) value.includeDomains = inc.value;
+  if (exc.value.length) value.excludeDomains = exc.value;
+  if (recency) value.recency = recency;
+  return { value, error: null };
+}
+
 export function jsonRpcError(id, code, message) {
   return { jsonrpc: "2.0", id, error: { code, message } };
 }
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 export const DEFAULT_PROTOCOL_VERSION = "2024-11-05";
-const ALLOWED_TOOL_ARGS = new Set(["query", "numResults"]);
+const ALLOWED_TOOL_ARGS = new Set(["query", "numResults", "includeDomains", "excludeDomains", "recency"]);
 
 export function createMcpHandler({ config, engine, version = VERSION, send, log: logger = noop }) {
   const pendingCalls = new Map(); // JSON-RPC request id -> AbortController
@@ -1062,7 +1673,7 @@ export function createMcpHandler({ config, engine, version = VERSION, send, log:
         return fail(
           id,
           INVALID_PARAMS,
-          `Invalid params: unexpected argument(s) ${extra.map((k) => JSON.stringify(k)).join(", ")}. Allowed arguments: query, numResults.`,
+          `Invalid params: unexpected argument(s) ${extra.map((k) => JSON.stringify(k)).join(", ")}. Allowed arguments: ${[...ALLOWED_TOOL_ARGS].join(", ")}.`,
         );
       }
     }
@@ -1079,10 +1690,16 @@ export function createMcpHandler({ config, engine, version = VERSION, send, log:
     const count = parsed.value;
     if (parsed.requested !== count) logger(`numResults ${describeValue(parsed.requested)} adjusted to ${count}`);
 
+    const parsedFilters = parseSearchFilters(args);
+    if (parsedFilters.error) return fail(id, INVALID_PARAMS, parsedFilters.error);
+
     const controller = new AbortController();
     pendingCalls.set(id, controller);
     try {
-      const result = await engine.search(query, count, { signal: controller.signal });
+      const searchOpts = parsedFilters.value
+        ? { signal: controller.signal, filters: parsedFilters.value }
+        : { signal: controller.signal };
+      const result = await engine.search(query, count, searchOpts);
       return ok(id, {
         content: [{ type: "text", text: renderResult(result, { query, maxChars: config.maxChars }) }],
         isError: !result.vendor,
@@ -1203,7 +1820,7 @@ export function startServer({
     logger("every tools/call will return this error instead of searching; other MCP methods still work.");
   } else {
     logger(
-      `config: vendors=${config.vendors.join(" -> ")} timeoutMs=${config.timeoutMs} maxChars=${config.maxChars} ttlMs=${config.ttlMs} cacheMax=${config.cacheMax} maxInflight=${config.maxInflight}`,
+      `config: vendors=${config.vendors.join(" -> ")} timeoutMs=${config.timeoutMs} maxChars=${config.maxChars} ttlMs=${config.ttlMs} cacheMax=${config.cacheMax} maxInflight=${config.maxInflight} cooldownMs=${config.cooldownMs} failureThreshold=${config.failureThreshold} bingHost=${config.bingHost}`,
     );
   }
 
@@ -1225,8 +1842,14 @@ export function startServer({
     timeoutMs: config.timeoutMs,
     exaApiKey: config.exaApiKey,
     tavilyApiKey: config.tavilyApiKey,
+    braveApiKey: config.braveApiKey,
+    searxngUrl: config.searxngUrl,
+    bingHost: config.bingHost,
+    lang: config.lang,
     ua: config.ua,
     maxInflight: config.maxInflight,
+    cooldownMs: config.cooldownMs,
+    failureThreshold: config.failureThreshold,
     log: logger,
   });
 

@@ -4,6 +4,41 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-07
+
+Major capability & resilience release: per-vendor circuit breaker, search filters, regional Bing & 3 new vendors (`duckduckgo`, `searxng`, `brave`), superset cache reuse, MCP tool annotations, and automated npm release workflow.
+
+### Added
+
+- **Per-vendor circuit breaker & cooldown.**
+  - New environment variables `WEBSEARCH_COOLDOWN_MS` (default `60000`, range `0–3600000`, `0` disables) and `WEBSEARCH_FAILURE_THRESHOLD` (default `2`, range `1–20`).
+  - Tracks per-vendor `{ failures, cooldownUntil, trips, lastError }` in `createSearchEngine()` and exposes vendor health snapshots via `engine.stats().vendors`.
+  - Demotes actively cooled vendors behind healthy or expired-cooldown (half-open) vendors while preserving configured order; falls back to the original order if all vendors are cooled down.
+  - Triggers immediate cooldown on HTTP 429 or rate-limit responses (`isRateLimitError()`), resets state and logs recovery on success, and never counts `CancelledError` toward failures or breaker trips.
+- **MCP Tool `annotations` on `web_search`.**
+  - Declares `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, and `openWorldHint: true` on `TOOLS[0]`.
+- **Optional `web_search` search filters (`includeDomains`, `excludeDomains`, `recency`).**
+  - Strict JSON-RPC `-32602` validation via `parseSearchFilters()` (up to `MAX_FILTER_DOMAINS = 20` bare hostnames without scheme/path/whitespace; `recency` in `"day" | "week" | "month" | "year"`).
+  - Mapped across all 6 vendors: Exa (`includeDomains`, `excludeDomains`, `startPublishedDate`), Tavily (`include_domains`, `exclude_domains`, `time_range`), Bing (`site:`/`-site:` + `filters=ex1:"ez1"|"ez2"|"ez3"`), DuckDuckGo (`site:`/`-site:` + `df=d|w|m|y`), SearXNG (`site:`/`-site:` + `time_range`), and Brave (`site:`/`-site:` + `freshness=pd|pw|pm|py`).
+- **Regional Bing configuration & 3 new search vendors (`duckduckgo`, `searxng`, `brave`).**
+  - `WEBSEARCH_BING_HOST` (default `"cn.bing.com"`, validated hostname) and `WEBSEARCH_LANG` (default `"zh-CN,zh;q=0.9,en;q=0.8"`, single-line `Accept-Language` header).
+  - `duckduckgo` keyless HTML vendor (`decodeDdgUrl`, `parseDuckDuckGoResults`, treats HTTP 202 as rate-limited).
+  - `searxng` self-hosted JSON vendor (`parseSearxngResults`, configured via `SEARXNG_URL` with strict `http://`/`https://` URL validation and trailing-slash stripping).
+  - `brave` Search API vendor (`parseBraveResults`, configured via `BRAVE_API_KEY` sent exclusively in the `X-Subscription-Token` header).
+  - All new vendors enforce the 5 MB streaming body cap (`readBody`), cancel non-2xx bodies (`cancelBody`), and sanitize HTML entities/snippets.
+- **Superset cache reuse & filter-aware cache isolation.**
+  - New `cacheBaseKey(query, filters)` stores `{ vendor, items, requestedCount }` under normalized query + sorted deduped filters while keeping `cacheKey(query, count, filters)` backward compatible.
+  - Subsequent requests with a smaller or equal `numResults` (`items.length >= count || requestedCount >= count`) return `items.slice(0, count)` directly from cache with zero upstream calls; larger `numResults` miss and refresh. `createCache()` gains `get(key, accept)` and `peek(key)`.
+- **Automated npm release workflow (`.github/workflows/release.yml`).**
+  - Publishes to npm on `v*` tags (and `workflow_dispatch`) with `npm publish --provenance --access public`, tag-vs-`package.json` version check, syntax check, `npm test`, and offline smoke test.
+
+### Changed
+
+- `VENDOR_NAMES` expanded to `["exa", "tavily", "bing", "duckduckgo", "searxng", "brave"]` (`DEFAULT_VENDORS` remains `["exa", "tavily", "bing"]`).
+- `package.json` bumped to `1.3.0` with added keywords (`duckduckgo`, `searxng`, `brave`, `circuit-breaker`).
+- Expanded deterministic offline test suite from 66 to 75 tests (67 unit + 8 process-level) plus 10 offline smoke assertions.
+- Updated `README.md` with `npx -y websearch-ring` usage, new environment variables, search filters, MCP annotations, circuit breaker, superset cache reuse, and release workflow documentation.
+
 ## [1.2.3] - 2026-12-07
 
 Full codebase audit & hardening release.
@@ -189,6 +224,7 @@ cache growth, and a test suite that actually asserts.
   failover, per-vendor timeout, TTL cache, identical-request coalescing,
   `via`/`attempts` transparency, single-file zero-dependency stdio MCP server.
 
+[1.3.0]: https://github.com/TWFU-wcy/websearch-ring/releases/tag/v1.3.0
 [1.2.3]: https://github.com/TWFU-wcy/websearch-ring/releases/tag/v1.2.3
 [1.2.0]: https://github.com/TWFU-wcy/websearch-ring/releases/tag/v1.2.0
 [1.1.0]: https://github.com/TWFU-wcy/websearch-ring/releases/tag/v1.1.0

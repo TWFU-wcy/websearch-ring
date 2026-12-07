@@ -11,16 +11,23 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  DEFAULT_BING_HOST,
+  DEFAULT_LANG,
   DEFAULT_PROTOCOL_VERSION,
+  DEFAULT_VENDORS,
   INVALID_REQUEST,
+  MAX_FILTER_DOMAINS,
   NUMERIC_SPECS,
   SUPPORTED_PROTOCOL_VERSIONS,
+  VALID_RECENCY,
   VENDOR_NAMES,
   VERSION,
   MAX_BODY_BYTES,
+  applyDomainFiltersToQuery,
   createSemaphore,
   readBody,
   buildRequestSignal,
+  cacheBaseKey,
   cacheKey,
   CancelledError,
   clampSnippet,
@@ -29,22 +36,32 @@ import {
   createMcpHandler,
   createSearchEngine,
   decodeBingUrl,
+  decodeDdgUrl,
   decodeEntities,
   describeValue,
   extractExaText,
   exa,
   bing,
+  brave,
+  duckduckgo,
+  searxng,
   tavily,
   formatConfigError,
   http,
   INVALID_PARAMS,
   isCancelled,
+  isRateLimitError,
+  isValidDomain,
   METHOD_NOT_FOUND,
   PARSE_ERROR,
   parseBingResults,
+  parseBraveResults,
   parseConfig,
+  parseDuckDuckGoResults,
   parseExaItems,
   parseNumResults,
+  parseSearchFilters,
+  parseSearxngResults,
   parseTavilyResults,
   readPackageVersion,
   renderResult,
@@ -107,13 +124,21 @@ test("config: defaults when nothing is set", () => {
   const c = parseConfig({});
   assert.equal(c.ok, true);
   assert.deepEqual(c.errors, []);
+  assert.deepEqual(VENDOR_NAMES, ["exa", "tavily", "bing", "duckduckgo", "searxng", "brave"]);
+  assert.deepEqual(DEFAULT_VENDORS, ["exa", "tavily", "bing"]);
   assert.deepEqual(c.vendors, ["exa", "tavily", "bing"]);
   assert.equal(c.timeoutMs, 12000);
   assert.equal(c.maxChars, 12000);
   assert.equal(c.ttlMs, 1200000);
   assert.equal(c.cacheMax, 512);
+  assert.equal(c.cooldownMs, 60000);
+  assert.equal(c.failureThreshold, 2);
+  assert.equal(c.bingHost, DEFAULT_BING_HOST);
+  assert.equal(c.lang, DEFAULT_LANG);
+  assert.equal(c.searxngUrl, null);
   assert.equal(c.exaApiKey, null);
   assert.equal(c.tavilyApiKey, null);
+  assert.equal(c.braveApiKey, null);
   for (const name of Object.keys(NUMERIC_SPECS)) assert.equal(c.sources[name], "default", name);
 });
 
@@ -138,7 +163,15 @@ test("config: every numeric variable rejects non-numbers, out-of-range and non-i
     assert.equal(c.ok, false, `${name}=${spec.max + 1} should be rejected`);
     assert.match(c.errors[0], /out of range/);
     // invalid values fall back to the documented default: deterministic, not NaN
-    const fieldOf = { WEBSEARCH_MAX_CHARS: "maxChars", WEBSEARCH_TTL_MS: "ttlMs", WEBSEARCH_TIMEOUT_MS: "timeoutMs", WEBSEARCH_CACHE_MAX: "cacheMax", WEBSEARCH_MAX_INFLIGHT: "maxInflight" };
+    const fieldOf = {
+      WEBSEARCH_MAX_CHARS: "maxChars",
+      WEBSEARCH_TTL_MS: "ttlMs",
+      WEBSEARCH_TIMEOUT_MS: "timeoutMs",
+      WEBSEARCH_CACHE_MAX: "cacheMax",
+      WEBSEARCH_MAX_INFLIGHT: "maxInflight",
+      WEBSEARCH_COOLDOWN_MS: "cooldownMs",
+      WEBSEARCH_FAILURE_THRESHOLD: "failureThreshold",
+    };
     assert.equal(c[fieldOf[name]], spec.def);
   }
 });
@@ -187,7 +220,7 @@ test("config: vendors are normalized, deduped and validated against the registry
   const nonsense = parseConfig({ WEBSEARCH_VENDORS: "nonsense" });
   assert.equal(nonsense.ok, false);
   assert.match(nonsense.errors[0], /"nonsense"/);
-  assert.match(nonsense.errors[0], /exa, tavily, bing/);
+  assert.match(nonsense.errors[0], /exa, tavily, bing, duckduckgo, searxng, brave/);
 
   const partial = parseConfig({ WEBSEARCH_VENDORS: "exa,qwant" });
   assert.equal(partial.ok, false);
@@ -486,7 +519,7 @@ test("G11: cancelling a request aborts upstream and never populates the cache", 
 
   assert.equal(started, 1);
   assert.equal(sawAbort, true, "upstream must observe the abort");
-  assert.equal(cache.has(cacheKey("hang", 3)), false, "a cancelled search must not be cached");
+  assert.equal(cache.has(cacheBaseKey("hang")), false, "a cancelled search must not be cached");
   assert.equal(cache.stats().size, 0);
   assert.equal(cache.stats().hits, 0);
   assert.equal(engine.stats().inflight, 0, "inflight bookkeeping must be cleaned up");
@@ -1023,7 +1056,15 @@ test("readBody: streams real fetch Responses incrementally and cancels on oversi
 });
 
 test("vendors: non-2xx responses cancel their body streams to avoid leaking sockets", async () => {
-  for (const [fn, name] of [[exa, "exa"], [tavily, "tavily"], [bing, "bing"]]) {
+  const cases = [
+    [exa, "exa", {}],
+    [tavily, "tavily", {}],
+    [bing, "bing", {}],
+    [duckduckgo, "duckduckgo", {}],
+    [searxng, "searxng", { searxngUrl: "https://searx.example.com" }],
+    [brave, "brave", { braveApiKey: "brave-test-key" }],
+  ];
+  for (const [fn, name, extraCtx] of cases) {
     let cancelled = false;
     const res = {
       ok: false,
@@ -1031,7 +1072,7 @@ test("vendors: non-2xx responses cancel their body streams to avoid leaking sock
       headers: { get: () => null },
       body: { cancel: async () => { cancelled = true; } },
     };
-    await assert.rejects(() => fn("q", 3, { fetchImpl: async () => res }), /HTTP 503/, name);
+    await assert.rejects(() => fn("q", 3, { ...extraCtx, fetchImpl: async () => res }), /HTTP 503/, name);
     assert.equal(cancelled, true, `${name} must cancel non-2xx response body`);
   }
 });
@@ -1297,4 +1338,706 @@ test("startServer: embedded custom streams flush replies and clean up without ex
   const parsed = JSON.parse(chunks.join("").trim());
   assert.equal(parsed.id, 1);
   assert.deepEqual(parsed.result, {});
+});
+
+// ------------------------------------------------------------------ v1.3.0 upgrade tests
+
+test("v1.3.0 config: circuit breaker, regional Bing, SearXNG URL, Brave API key, and new vendors", () => {
+  const valid = parseConfig({
+    WEBSEARCH_VENDORS: "duckduckgo, searxng, brave",
+    WEBSEARCH_COOLDOWN_MS: "0",
+    WEBSEARCH_FAILURE_THRESHOLD: "5",
+    WEBSEARCH_BING_HOST: "  WWW.BING.COM ",
+    WEBSEARCH_LANG: "  en-US,en;q=0.9  ",
+    SEARXNG_URL: "  https://search.example.org/sub///  ",
+    BRAVE_API_KEY: "  BSA-secret-123  ",
+  });
+  assert.equal(valid.ok, true, JSON.stringify(valid.errors));
+  assert.deepEqual(valid.vendors, ["duckduckgo", "searxng", "brave"]);
+  assert.equal(valid.cooldownMs, 0);
+  assert.equal(valid.failureThreshold, 5);
+  assert.equal(valid.bingHost, "www.bing.com");
+  assert.equal(valid.lang, "en-US,en;q=0.9");
+  assert.equal(valid.searxngUrl, "https://search.example.org/sub");
+  assert.equal(valid.braveApiKey, "BSA-secret-123");
+  assert.equal(valid.sources.WEBSEARCH_COOLDOWN_MS, "env");
+  assert.equal(valid.sources.WEBSEARCH_FAILURE_THRESHOLD, "env");
+  assert.equal(valid.sources.WEBSEARCH_BING_HOST, "env");
+  assert.equal(valid.sources.WEBSEARCH_LANG, "env");
+  assert.equal(valid.sources.SEARXNG_URL, "env");
+  assert.equal(valid.sources.BRAVE_API_KEY, "env");
+
+  // Invalid host, URL protocols, newlines
+  const badBing = parseConfig({ WEBSEARCH_BING_HOST: "https://www.bing.com/search" });
+  assert.equal(badBing.ok, false);
+  assert.equal(badBing.bingHost, DEFAULT_BING_HOST);
+  assert.match(badBing.errors[0], /WEBSEARCH_BING_HOST.*not a valid hostname/);
+
+  const badSearxProto = parseConfig({ SEARXNG_URL: "ftp://searx.local" });
+  assert.equal(badSearxProto.ok, false);
+  assert.equal(badSearxProto.searxngUrl, null);
+  assert.match(badSearxProto.errors[0], /SEARXNG_URL.*unsupported protocol/);
+
+  const badSearxSyntax = parseConfig({ SEARXNG_URL: "not-a-url" });
+  assert.equal(badSearxSyntax.ok, false);
+  assert.match(badSearxSyntax.errors[0], /SEARXNG_URL.*not a valid URL/);
+
+  const badNewlines = parseConfig({
+    WEBSEARCH_LANG: "en-US\r\nX-Injected: 1",
+    BRAVE_API_KEY: "key1\nkey2",
+    SEARXNG_URL: "https://searx.local\n/evil",
+  });
+  assert.equal(badNewlines.ok, false);
+  assert.equal(badNewlines.errors.length, 3);
+  assert.match(badNewlines.errors.join("\n"), /WEBSEARCH_LANG.*newline/);
+  assert.match(badNewlines.errors.join("\n"), /BRAVE_API_KEY.*newline/);
+  assert.match(badNewlines.errors.join("\n"), /SEARXNG_URL.*newline/);
+
+  assert.equal(isValidDomain("github.com"), true);
+  assert.equal(isValidDomain("sub.docs.example.co.uk"), true);
+  assert.equal(isValidDomain("localhost"), false);
+  assert.equal(isValidDomain("https://github.com"), false);
+  assert.equal(isValidDomain("github.com/org"), false);
+  assert.equal(isValidDomain("127.0.0.1"), false);
+  assert.equal(isValidDomain("-bad.com"), false);
+});
+
+test("v1.3.0 MCP annotations and filter inputSchema are exposed via tools/list", async () => {
+  const { sent, send, log } = collect();
+  const handler = createMcpHandler({
+    config: baseConfig(),
+    engine: stubEngine(async () => ({ vendor: "exa", items: [], attempts: [] })),
+    send,
+    log,
+  });
+  await callHandler(handler, { jsonrpc: "2.0", id: 1, method: "tools/list" });
+  const tool = sent[0].result.tools.find((t) => t.name === "web_search");
+  assert.ok(tool);
+  assert.deepEqual(tool.annotations, {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: true,
+  });
+  assert.equal(tool.inputSchema.properties.includeDomains.type, "array");
+  assert.equal(tool.inputSchema.properties.includeDomains.maxItems, MAX_FILTER_DOMAINS);
+  assert.equal(tool.inputSchema.properties.excludeDomains.type, "array");
+  assert.equal(tool.inputSchema.properties.excludeDomains.maxItems, MAX_FILTER_DOMAINS);
+  assert.deepEqual(tool.inputSchema.properties.recency.enum, VALID_RECENCY);
+});
+
+test("v1.3.0 filters: parseSearchFilters and tools/call enforce strict -32602 validation", async () => {
+  assert.deepEqual(parseSearchFilters({}), { value: null, error: null });
+  assert.deepEqual(
+    parseSearchFilters({
+      includeDomains: [" GitHub.COM ", "nodejs.org", "github.com"],
+      excludeDomains: ["Pinterest.com"],
+      recency: "week",
+    }),
+    {
+      value: {
+        includeDomains: ["github.com", "nodejs.org"],
+        excludeDomains: ["pinterest.com"],
+        recency: "week",
+      },
+      error: null,
+    },
+  );
+  // Empty arrays with no recency normalize cleanly to null
+  assert.deepEqual(parseSearchFilters({ includeDomains: [], excludeDomains: [] }), { value: null, error: null });
+
+  const { sent, send, log } = collect();
+  const received = [];
+  const handler = createMcpHandler({
+    config: baseConfig(),
+    engine: stubEngine(async (q, count, opts) => {
+      received.push({ q, count, filters: opts.filters ?? null });
+      return { vendor: "exa", items: [{ title: "ok", url: "https://github.com/a", snippet: "s" }], attempts: [] };
+    }),
+    send,
+    log,
+  });
+
+  const badCases = [
+    [{ query: "q", includeDomains: "github.com" }, /"includeDomains" must be an array/],
+    [{ query: "q", includeDomains: null }, /"includeDomains" must be an array/],
+    [{ query: "q", excludeDomains: 123 }, /"excludeDomains" must be an array/],
+    [{ query: "q", includeDomains: [123] }, /entries must be non-empty domain strings/],
+    [{ query: "q", includeDomains: ["https://github.com"] }, /invalid domain/],
+    [{ query: "q", includeDomains: ["github.com/path"] }, /invalid domain/],
+    [{ query: "q", excludeDomains: ["bad host.com"] }, /invalid domain/],
+    [
+      { query: "q", includeDomains: Array.from({ length: MAX_FILTER_DOMAINS + 1 }, (_, i) => `d${i}.example.com`) },
+      /maximum is 20/,
+    ],
+    [{ query: "q", recency: "hour" }, /"recency" must be one of day, week, month, year/],
+    [{ query: "q", recency: null }, /"recency" must be one of/],
+    [{ query: "q", recency: 7 }, /"recency" must be one of/],
+  ];
+
+  let id = 1;
+  for (const [args, pattern] of badCases) {
+    await toolsCall(handler, id, args);
+    const reply = sent[sent.length - 1];
+    assert.equal(reply.error?.code, INVALID_PARAMS, `case ${id} must return -32602`);
+    assert.match(reply.error.message, pattern);
+    id += 1;
+  }
+  assert.equal(received.length, 0, "invalid filters must never reach the search engine");
+
+  // Valid filtered call reaches engine with normalized filters
+  await toolsCall(handler, 100, {
+    query: "node",
+    numResults: 4,
+    includeDomains: ["NodeJS.org", "github.com"],
+    excludeDomains: ["spam.example.com"],
+    recency: "month",
+  });
+  assert.equal(sent[sent.length - 1].result.isError, false);
+  assert.deepEqual(received[0], {
+    q: "node",
+    count: 4,
+    filters: {
+      includeDomains: ["nodejs.org", "github.com"],
+      excludeDomains: ["spam.example.com"],
+      recency: "month",
+    },
+  });
+});
+
+test("v1.3.0 filters: payload mapping across all 6 vendors (Exa, Tavily, Bing, DuckDuckGo, SearXNG, Brave)", async () => {
+  assert.equal(
+    applyDomainFiltersToQuery("rust async", { includeDomains: ["docs.rs"], excludeDomains: ["spam.test"] }),
+    "rust async site:docs.rs -site:spam.test",
+  );
+  assert.equal(
+    applyDomainFiltersToQuery("rust async", {
+      includeDomains: ["docs.rs", "rust-lang.org"],
+      excludeDomains: ["a.test", "b.test"],
+    }),
+    "rust async (site:docs.rs OR site:rust-lang.org) -site:a.test -site:b.test",
+  );
+
+  const fixedNow = Date.UTC(2026, 5, 15, 12, 0, 0);
+  const filters = {
+    includeDomains: ["github.com", "nodejs.org"],
+    excludeDomains: ["spam.test"],
+    recency: "week",
+  };
+
+  // 1. Exa
+  let exaBody;
+  await exa("node release", 5, {
+    filters,
+    now: () => fixedNow,
+    fetchImpl: async (_url, opts) => {
+      exaBody = JSON.parse(opts.body);
+      return makeRes({ body: contentFrame(EXA_TEXT, "json") });
+    },
+  });
+  assert.deepEqual(exaBody.params.arguments.includeDomains, ["github.com", "nodejs.org"]);
+  assert.deepEqual(exaBody.params.arguments.excludeDomains, ["spam.test"]);
+  assert.equal(exaBody.params.arguments.startPublishedDate, new Date(fixedNow - 7 * 86_400_000).toISOString());
+
+  // 2. Tavily
+  let tavilyBody;
+  await tavily("node release", 5, {
+    filters,
+    fetchImpl: async (_url, opts) => {
+      tavilyBody = JSON.parse(opts.body);
+      return makeRes({ payload: { results: [{ title: "T", url: "https://nodejs.org", content: "ok" }] } });
+    },
+  });
+  assert.deepEqual(tavilyBody.include_domains, ["github.com", "nodejs.org"]);
+  assert.deepEqual(tavilyBody.exclude_domains, ["spam.test"]);
+  assert.equal(tavilyBody.time_range, "week");
+
+  // 3. Bing (recency day/week/month -> ez1/ez2/ez3, year omits filters param; plus custom bingHost & lang)
+  const bingSeen = [];
+  for (const [recency, expectedFilter] of [
+    ["day", 'ex1:"ez1"'],
+    ["week", 'ex1:"ez2"'],
+    ["month", 'ex1:"ez3"'],
+    ["year", null],
+  ]) {
+    await bing("node release", 3, {
+      bingHost: "www.bing.com",
+      lang: "en-US,en;q=0.9",
+      filters: { ...filters, recency },
+      fetchImpl: async (url, opts) => {
+        bingSeen.push({ url, headers: opts.headers });
+        return makeRes({
+          body: `<li class="b_algo"><h2><a href="https://nodejs.org">Node</a></h2><p>ok</p></li>`,
+          contentType: "text/html",
+        });
+      },
+    });
+    const last = bingSeen[bingSeen.length - 1];
+    const parsed = new URL(last.url);
+    assert.equal(parsed.hostname, "www.bing.com");
+    assert.equal(parsed.searchParams.get("q"), "node release (site:github.com OR site:nodejs.org) -site:spam.test");
+    assert.equal(parsed.searchParams.get("filters"), expectedFilter);
+    assert.equal(last.headers["Accept-Language"], "en-US,en;q=0.9");
+  }
+
+  // 4. DuckDuckGo
+  let ddgUrl;
+  let ddgHeaders;
+  const ddgHtml = `<div class="result"><a class="result__a" href="https://nodejs.org">Node</a><a class="result__snippet">ok</a></div>`;
+  await duckduckgo("node release", 3, {
+    lang: "en-GB",
+    filters: { includeDomains: ["nodejs.org"], excludeDomains: ["spam.test"], recency: "month" },
+    fetchImpl: async (url, opts) => {
+      ddgUrl = new URL(url);
+      ddgHeaders = opts.headers;
+      return makeRes({ body: ddgHtml, contentType: "text/html" });
+    },
+  });
+  assert.equal(ddgUrl.origin + ddgUrl.pathname, "https://html.duckduckgo.com/html/");
+  assert.equal(ddgUrl.searchParams.get("q"), "node release site:nodejs.org -site:spam.test");
+  assert.equal(ddgUrl.searchParams.get("df"), "m");
+  assert.equal(ddgHeaders["Accept-Language"], "en-GB");
+
+  // 5. SearXNG
+  let searxUrl;
+  await searxng("node release", 3, {
+    searxngUrl: "https://searx.example.org/",
+    filters: { includeDomains: ["nodejs.org"], excludeDomains: ["spam.test"], recency: "year" },
+    fetchImpl: async (url) => {
+      searxUrl = new URL(url);
+      return makeRes({ payload: { results: [{ title: "Node", url: "https://nodejs.org", content: "ok" }] } });
+    },
+  });
+  assert.equal(searxUrl.origin + searxUrl.pathname, "https://searx.example.org/search");
+  assert.equal(searxUrl.searchParams.get("format"), "json");
+  assert.equal(searxUrl.searchParams.get("q"), "node release site:nodejs.org -site:spam.test");
+  assert.equal(searxUrl.searchParams.get("time_range"), "year");
+
+  // 6. Brave
+  let braveUrl;
+  let braveHeaders;
+  await brave("node release", 4, {
+    braveApiKey: "BSA-live-token",
+    filters: { includeDomains: ["nodejs.org"], excludeDomains: ["spam.test"], recency: "day" },
+    fetchImpl: async (url, opts) => {
+      braveUrl = new URL(url);
+      braveHeaders = opts.headers;
+      return makeRes({
+        payload: { web: { results: [{ title: "Node", url: "https://nodejs.org", description: "ok" }] } },
+      });
+    },
+  });
+  assert.equal(braveUrl.origin + braveUrl.pathname, "https://api.search.brave.com/res/v1/web/search");
+  assert.equal(braveUrl.searchParams.get("q"), "node release site:nodejs.org -site:spam.test");
+  assert.equal(braveUrl.searchParams.get("count"), "4");
+  assert.equal(braveUrl.searchParams.get("freshness"), "pd");
+  assert.equal(braveUrl.href.includes("BSA-live-token"), false, "Brave API key must never appear in the URL");
+  assert.equal(braveHeaders["X-Subscription-Token"], "BSA-live-token");
+});
+
+test("v1.3.0 new vendors: DuckDuckGo URL decoding, HTML parsing, ads filtering, and HTTP 202 rate-limit", async () => {
+  const target = "https://example.com/docs?a=1&b=2";
+  assert.equal(
+    decodeDdgUrl(`//duckduckgo.com/l/?kh=-1&amp;uddg=${encodeURIComponent(target)}&amp;rut=abc`),
+    target,
+  );
+  assert.equal(decodeDdgUrl("https://plain.example.com/page"), "https://plain.example.com/page");
+  assert.equal(decodeDdgUrl(`//duckduckgo.com/l/?uddg=${encodeURIComponent("javascript:alert(1)")}`), null);
+  assert.equal(decodeDdgUrl("//duckduckgo.com/l/?uddg=%E0%A4%A"), null);
+  assert.equal(decodeDdgUrl("/relative/path"), null);
+  assert.equal(decodeDdgUrl(""), null);
+
+  const html = [
+    `<div class="result result--ad"><a class="result__a" href="https://ad.example.com">Ad</a><a class="result__snippet">Buy</a></div>`,
+    `<div class="result results_links results_links_deep web-result">`,
+    `  <div class="links_main"><h2 class="result__title"><a class="result__a" href="//duckduckgo.com/l/?uddg=${encodeURIComponent(target)}">Docs &amp; Guide &#999999999;</a></h2></div>`,
+    `  <a class="result__snippet">Fast <b>snippet</b> &amp; safe &#xD800;</a>`,
+    `</div>`,
+    `<div class="result"><a class="result__a" href='https://two.example.com'>Second</a><span class='result__snippet'>Two text</span></div>`,
+    `<div class="result result--more"><a class="result__a" href="https://more.example.com">More</a></div>`,
+  ].join("\n");
+
+  const all = parseDuckDuckGoResults(html, 5);
+  assert.equal(all.length, 2, "ad and result--more blocks must be excluded");
+  assert.equal(all[0].url, target);
+  assert.equal(all[0].title, "Docs & Guide &#999999999;");
+  assert.equal(all[0].snippet, "Fast snippet & safe &#xD800;");
+  assert.equal(all[1].url, "https://two.example.com");
+  assert.equal(all[1].snippet, "Two text");
+  assert.equal(parseDuckDuckGoResults(html, 1).length, 1);
+
+  // HTTP 202 bot challenge cancels body and surfaces rate limited error
+  let cancelled202 = false;
+  await assert.rejects(
+    () =>
+      duckduckgo("q", 3, {
+        fetchImpl: async () => ({
+          ok: true,
+          status: 202,
+          headers: { get: () => "text/html" },
+          body: { cancel: async () => { cancelled202 = true; } },
+        }),
+      }),
+    /HTTP 202 \(rate limited\)/,
+  );
+  assert.equal(cancelled202, true);
+
+  // Empty/changed HTML layout fails clearly
+  await assert.rejects(
+    () => duckduckgo("q", 3, { fetchImpl: async () => makeRes({ body: "<html></html>", contentType: "text/html" }) }),
+    /no results \(page layout may have changed\)/,
+  );
+});
+
+test("v1.3.0 new vendors: SearXNG and Brave parsers, config validation, and error handling", async () => {
+  // SearXNG parser
+  assert.deepEqual(parseSearxngResults({ results: "bad" }, 5), []);
+  const sxItems = parseSearxngResults(
+    {
+      results: [
+        null,
+        { title: "", url: "" },
+        { title: "One &amp; Only", url: "https://sx.test/1", content: "<b>desc</b>", publishedDate: "2026-01-10" },
+        { title: "Two", url: "https://sx.test/2", content: "second" },
+      ],
+    },
+    1,
+  );
+  assert.equal(sxItems.length, 1);
+  assert.deepEqual(sxItems[0], {
+    title: "One & Only",
+    url: "https://sx.test/1",
+    snippet: "desc",
+    date: "2026-01-10",
+  });
+
+  await assert.rejects(() => searxng("q", 3, {}), /SEARXNG_URL is not configured/);
+  await assert.rejects(() => searxng("q", 3, { searxngUrl: "not-a-url" }), /invalid SEARXNG_URL/);
+  await assert.rejects(() => searxng("q", 3, { searxngUrl: "ftp://searx.test" }), /unsupported SEARXNG_URL protocol/);
+  await assert.rejects(
+    () => searxng("q", 3, { searxngUrl: "https://sx.test", fetchImpl: async () => makeRes({ body: "{bad" }) }),
+    /invalid JSON from upstream/,
+  );
+  await assert.rejects(
+    () => searxng("q", 3, { searxngUrl: "https://sx.test", fetchImpl: async () => makeRes({ payload: { results: [] } }) }),
+    /no results/,
+  );
+
+  // Brave parser
+  assert.deepEqual(parseBraveResults({ web: { results: null } }, 5), []);
+  const brItems = parseBraveResults(
+    {
+      web: {
+        results: [
+          null,
+          { title: "Brave &amp; Fast", url: "https://br.test/1", description: "<i>hello</i>", page_age: "2026-02-01" },
+          { title: "Extra", url: "https://br.test/2", description: "", extra_snippets: ["from extra"], age: "2 days ago" },
+        ],
+      },
+    },
+    5,
+  );
+  assert.equal(brItems.length, 2);
+  assert.deepEqual(brItems[0], {
+    title: "Brave & Fast",
+    url: "https://br.test/1",
+    snippet: "hello",
+    date: "2026-02-01",
+  });
+  assert.deepEqual(brItems[1], {
+    title: "Extra",
+    url: "https://br.test/2",
+    snippet: "from extra",
+    date: "2 days ago",
+  });
+  assert.equal(parseBraveResults({ web: { results: brItems } }, 1).length, 1);
+
+  await assert.rejects(() => brave("q", 3, {}), /BRAVE_API_KEY is not configured/);
+  await assert.rejects(
+    () => brave("q", 3, { braveApiKey: "k", fetchImpl: async () => makeRes({ body: "not-json" }) }),
+    /invalid JSON from upstream/,
+  );
+  await assert.rejects(
+    () => brave("q", 3, { braveApiKey: "k", fetchImpl: async () => makeRes({ payload: { web: { results: [] } } }) }),
+    /no results/,
+  );
+
+  // Bing runtime host validation guard
+  await assert.rejects(() => bing("q", 3, { bingHost: "https://evil.test/x" }), /invalid WEBSEARCH_BING_HOST/);
+});
+
+test("v1.3.0 circuit breaker: threshold demotion, immediate 429 cooldown, half-open recovery, all-cooled fallback, and cancel safety", async () => {
+  assert.equal(isRateLimitError(new Error("HTTP 429")), true);
+  assert.equal(isRateLimitError(new Error("HTTP 202 (rate limited)")), true);
+  assert.equal(isRateLimitError(new Error("Too Many Requests")), true);
+  assert.equal(isRateLimitError(new Error("HTTP 500")), false);
+
+  let clock = 10_000;
+  const logs = [];
+  const callOrder = [];
+  let exaShouldFail = true;
+  let tavilyShouldFail = false;
+
+  const engine = createSearchEngine({
+    cache: createCache({ ttlMs: 0, maxEntries: 8 }),
+    vendors: ["exa", "tavily", "bing"],
+    cooldownMs: 30_000,
+    failureThreshold: 2,
+    now: () => clock,
+    log: (m) => logs.push(m),
+    registry: {
+      exa: async () => {
+        callOrder.push("exa");
+        if (exaShouldFail) throw new Error("HTTP 503");
+        return [{ title: "Exa OK", url: "https://exa.test", snippet: "ok" }];
+      },
+      tavily: async () => {
+        callOrder.push("tavily");
+        if (tavilyShouldFail) throw new Error("HTTP 429");
+        return [{ title: "Tavily OK", url: "https://tav.test", snippet: "ok" }];
+      },
+      bing: async () => {
+        callOrder.push("bing");
+        return [{ title: "Bing OK", url: "https://bing.test", snippet: "ok" }];
+      },
+    },
+  });
+
+  // Failure #1 (< threshold 2): exa fails, tavily serves, exa is NOT yet cooling down
+  const r1 = await engine.search("q1", 3);
+  assert.equal(r1.vendor, "tavily");
+  assert.equal(engine.stats().vendors.exa.failures, 1);
+  assert.equal(engine.stats().vendors.exa.coolingDown, false);
+  assert.equal(engine.stats().vendors.exa.trips, 0);
+
+  // Failure #2 (reaches threshold 2): exa enters cooldown for 30_000ms
+  clock += 1000;
+  const r2 = await engine.search("q2", 3);
+  assert.equal(r2.vendor, "tavily");
+  assert.equal(engine.stats().vendors.exa.failures, 2);
+  assert.equal(engine.stats().vendors.exa.coolingDown, true);
+  assert.equal(engine.stats().vendors.exa.cooldownUntil, clock + 30_000);
+  assert.equal(engine.stats().vendors.exa.cooldownRemainingMs, 30_000);
+  assert.equal(engine.stats().vendors.exa.trips, 1);
+  assert.equal(engine.stats().vendors.exa.lastError, "HTTP 503");
+  assert.ok(logs.some((l) => /vendor exa entering cooldown for 30000ms/.test(l)));
+
+  // Demotion: next search tries tavily FIRST without calling cooled-down exa
+  callOrder.length = 0;
+  clock += 5000;
+  const r3 = await engine.search("q3", 3);
+  assert.equal(r3.vendor, "tavily");
+  assert.deepEqual(callOrder, ["tavily"]);
+  assert.equal(engine.stats().vendors.exa.cooldownRemainingMs, 25_000);
+
+  // Immediate cooldown on HTTP 429 even on the very first failure (failures=1 < threshold=2)
+  callOrder.length = 0;
+  tavilyShouldFail = true;
+  const r4 = await engine.search("q4", 3);
+  assert.equal(r4.vendor, "bing");
+  assert.deepEqual(callOrder, ["tavily", "bing"]);
+  assert.equal(engine.stats().vendors.tavily.failures, 1);
+  assert.equal(engine.stats().vendors.tavily.coolingDown, true);
+  assert.equal(engine.stats().vendors.tavily.trips, 1);
+  assert.ok(logs.some((l) => /vendor tavily entering cooldown.*rate limit/.test(l)));
+
+  // Half-open recovery: advance clock past exa's cooldownUntil (tavily still cooling down)
+  clock += 26_000; // now = 42_000 > exa cooldownUntil (41_000), < tavily cooldownUntil (46_000)
+  assert.equal(engine.stats().vendors.exa.coolingDown, false);
+  assert.equal(engine.stats().vendors.tavily.coolingDown, true);
+  callOrder.length = 0;
+  exaShouldFail = false;
+  const r5 = await engine.search("q5", 3);
+  assert.equal(r5.vendor, "exa");
+  assert.deepEqual(callOrder, ["exa"]);
+  assert.equal(engine.stats().vendors.exa.failures, 0);
+  assert.equal(engine.stats().vendors.exa.cooldownUntil, 0);
+  assert.equal(engine.stats().vendors.exa.lastError, null);
+  assert.ok(logs.some((l) => /vendor exa recovered from cooldown/.test(l)));
+
+  // Half-open failure re-trips cooldown and increments trips
+  clock += 5000; // now = 47_000 > tavily cooldownUntil (46_000) -> tavily is half-open
+  exaShouldFail = true; // exa fails once (failures=1 < threshold=2), then half-open tavily fails with 429 again
+  callOrder.length = 0;
+  const r6 = await engine.search("q6", 3);
+  assert.equal(r6.vendor, "bing");
+  assert.deepEqual(callOrder, ["exa", "tavily", "bing"]);
+  assert.equal(engine.stats().vendors.tavily.coolingDown, true);
+  assert.equal(engine.stats().vendors.tavily.trips, 2);
+  assert.equal(engine.stats().vendors.tavily.cooldownUntil, clock + 30_000);
+
+  // All-cooled fallback: when EVERY vendor is actively cooled down, original order is still tried
+  let allClock = 1000;
+  const allOrder = [];
+  const allCooledEngine = createSearchEngine({
+    cache: createCache({ ttlMs: 0, maxEntries: 4 }),
+    vendors: ["exa", "tavily"],
+    cooldownMs: 60_000,
+    failureThreshold: 1,
+    now: () => allClock,
+    registry: {
+      exa: async () => {
+        allOrder.push("exa");
+        throw new Error("HTTP 502");
+      },
+      tavily: async () => {
+        allOrder.push("tavily");
+        throw new Error("HTTP 503");
+      },
+    },
+  });
+  await allCooledEngine.search("first", 2);
+  assert.equal(allCooledEngine.stats().vendors.exa.coolingDown, true);
+  assert.equal(allCooledEngine.stats().vendors.tavily.coolingDown, true);
+  allOrder.length = 0;
+  allClock += 1000;
+  const fallbackRes = await allCooledEngine.search("second", 2);
+  assert.equal(fallbackRes.vendor, null);
+  assert.deepEqual(allOrder, ["exa", "tavily"], "all-cooled ring must fall back to original vendor order");
+
+  // CancelledError must never increment failures or trip the breaker
+  const ac = new AbortController();
+  const cancelEngine = createSearchEngine({
+    cache: createCache({ ttlMs: 0, maxEntries: 4 }),
+    vendors: ["exa"],
+    cooldownMs: 60_000,
+    failureThreshold: 1,
+    registry: {
+      exa: async () => {
+        ac.abort();
+        throw new CancelledError();
+      },
+    },
+  });
+  await assert.rejects(() => cancelEngine.search("abort-me", 2, { signal: ac.signal }), (e) => isCancelled(e));
+  assert.equal(cancelEngine.stats().vendors.exa.failures, 0);
+  assert.equal(cancelEngine.stats().vendors.exa.trips, 0);
+  assert.equal(cancelEngine.stats().vendors.exa.coolingDown, false);
+
+  // cooldownMs: 0 disables the circuit breaker completely
+  const disabledOrder = [];
+  const disabledEngine = createSearchEngine({
+    cache: createCache({ ttlMs: 0, maxEntries: 4 }),
+    vendors: ["exa", "tavily"],
+    cooldownMs: 0,
+    failureThreshold: 1,
+    registry: {
+      exa: async () => {
+        disabledOrder.push("exa");
+        throw new Error("HTTP 429");
+      },
+      tavily: async () => {
+        disabledOrder.push("tavily");
+        return [{ title: "T", url: "https://t.test", snippet: "ok" }];
+      },
+    },
+  });
+  await disabledEngine.search("d1", 1);
+  await disabledEngine.search("d2", 1);
+  assert.deepEqual(disabledOrder, ["exa", "tavily", "exa", "tavily"]);
+  assert.equal(disabledEngine.stats().vendors.exa.coolingDown, false);
+  assert.equal(disabledEngine.stats().vendors.exa.trips, 0);
+});
+
+test("v1.3.0 superset cache reuse & filter-aware cache isolation", async () => {
+  // Backward-compatible 2-arg cacheKey and deterministic cacheBaseKey
+  assert.equal(cacheKey("Hello   World", 8), "hello world::8");
+  assert.equal(
+    cacheBaseKey("Node", { includeDomains: ["B.com", "a.com", "a.com"], recency: "week" }),
+    cacheBaseKey("  node ", { includeDomains: ["a.com", "b.com"], recency: "week" }),
+  );
+  assert.notEqual(
+    cacheBaseKey("node", { recency: "day" }),
+    cacheBaseKey("node", { recency: "week" }),
+  );
+
+  let upstreamCalls = 0;
+  const cache = createCache({ ttlMs: 60_000, maxEntries: 16 });
+  const engine = createSearchEngine({
+    cache,
+    vendors: ["exa"],
+    registry: {
+      exa: async (q, count, ctx) => {
+        upstreamCalls += 1;
+        return Array.from({ length: count }, (_, i) => ({
+          title: `${q}#${i + 1}`,
+          url: `https://example.com/${i + 1}`,
+          snippet: ctx.filters?.recency || "none",
+        }));
+      },
+    },
+  });
+
+  // 1. Fetch 8 items -> upstream called once
+  const r8 = await engine.search("typescript", 8);
+  assert.equal(r8.cached, false);
+  assert.equal(r8.items.length, 8);
+  assert.equal(upstreamCalls, 1);
+
+  // 2. Request 3 items -> superset cache hit, sliced to 3 items, 0 additional upstream calls
+  const r3 = await engine.search("TypeScript", 3);
+  assert.equal(r3.cached, true);
+  assert.equal(r3.vendor, "exa");
+  assert.equal(r3.items.length, 3);
+  assert.deepEqual(
+    r3.items.map((it) => it.title),
+    ["typescript#1", "typescript#2", "typescript#3"],
+  );
+  assert.equal(upstreamCalls, 1, "superset cache hit must not call upstream");
+
+  // 3. Request 10 items -> cache miss (10 > 8), calls upstream and refreshes cache
+  const r10 = await engine.search("typescript", 10);
+  assert.equal(r10.cached, false);
+  assert.equal(r10.items.length, 10);
+  assert.equal(upstreamCalls, 2);
+
+  // 4. Subsequent request for 9 items -> hits refreshed 10-item cache
+  const r9 = await engine.search("typescript", 9);
+  assert.equal(r9.cached, true);
+  assert.equal(r9.items.length, 9);
+  assert.equal(upstreamCalls, 2);
+
+  // 5. Different filters must NEVER collide with unfiltered or differently-filtered cache entries
+  const filteredDay = await engine.search("typescript", 3, { filters: { recency: "day" } });
+  assert.equal(filteredDay.cached, false);
+  assert.equal(filteredDay.items[0].snippet, "day");
+  assert.equal(upstreamCalls, 3);
+
+  const filteredDomain = await engine.search("typescript", 3, {
+    filters: { includeDomains: ["typescriptlang.org", "github.com"], recency: "day" },
+  });
+  assert.equal(filteredDomain.cached, false);
+  assert.equal(upstreamCalls, 4);
+
+  // Same domains in different order/case -> cache hit
+  const filteredDomainReordered = await engine.search("typescript", 2, {
+    filters: { includeDomains: ["GitHub.com", "typescriptlang.org"], recency: "day" },
+  });
+  assert.equal(filteredDomainReordered.cached, true);
+  assert.equal(filteredDomainReordered.items.length, 2);
+  assert.equal(upstreamCalls, 4);
+
+  // 6. When upstream returns fewer items than requested (e.g. asked 8, got 4), requesting 6 still hits cache
+  let sparseCalls = 0;
+  const sparseEngine = createSearchEngine({
+    cache: createCache({ ttlMs: 60_000, maxEntries: 8 }),
+    vendors: ["exa"],
+    registry: {
+      exa: async () => {
+        sparseCalls += 1;
+        return [
+          { title: "1", url: "https://e.test/1", snippet: "" },
+          { title: "2", url: "https://e.test/2", snippet: "" },
+          { title: "3", url: "https://e.test/3", snippet: "" },
+          { title: "4", url: "https://e.test/4", snippet: "" },
+        ];
+      },
+    },
+  });
+  const firstSparse = await sparseEngine.search("rare topic", 8);
+  assert.equal(firstSparse.items.length, 4);
+  const secondSparse = await sparseEngine.search("rare topic", 6);
+  assert.equal(secondSparse.cached, true);
+  assert.equal(secondSparse.items.length, 4);
+  assert.equal(sparseCalls, 1);
 });

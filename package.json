@@ -1,6 +1,6 @@
 {
   "name": "websearch-ring",
-  "version": "1.2.3",
+  "version": "1.3.0",
   "description": "Multi-vendor web search MCP server with keyless-first rotation, automatic failover, bounded TTL cache, and concurrent-request coalescing.",
   "type": "module",
   "bin": {
@@ -41,6 +41,10 @@
     "exa",
     "tavily",
     "bing",
+    "duckduckgo",
+    "searxng",
+    "brave",
+    "circuit-breaker",
     "failover",
     "keyless"
   ],

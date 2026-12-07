@@ -56,12 +56,19 @@ try {
 
   client.send({ jsonrpc: "2.0", id: 2, method: "tools/list" });
   const list = await client.reply(2);
-  check("tools/list: web_search with the documented input schema", () => {
+  check("tools/list: web_search with documented input schema and MCP annotations", () => {
     const tool = list.result?.tools?.find((t) => t.name === "web_search");
     assert(tool, `web_search missing from ${JSON.stringify(list.result?.tools?.map((t) => t.name))}`);
     assert(tool.description.length > 20, "tool description must be non-empty");
+    assert(tool.annotations?.readOnlyHint === true, `expected annotations.readOnlyHint=true, got ${JSON.stringify(tool.annotations)}`);
+    assert(tool.annotations?.destructiveHint === false, `expected annotations.destructiveHint=false, got ${JSON.stringify(tool.annotations)}`);
+    assert(tool.annotations?.idempotentHint === true, `expected annotations.idempotentHint=true, got ${JSON.stringify(tool.annotations)}`);
+    assert(tool.annotations?.openWorldHint === true, `expected annotations.openWorldHint=true, got ${JSON.stringify(tool.annotations)}`);
     assert(tool.inputSchema?.properties?.query?.type === "string", "query must be a string property");
     assert(tool.inputSchema?.properties?.numResults?.type === "integer", "numResults must be declared integer");
+    assert(tool.inputSchema?.properties?.includeDomains?.type === "array", "includeDomains must be declared array");
+    assert(tool.inputSchema?.properties?.excludeDomains?.type === "array", "excludeDomains must be declared array");
+    assert(tool.inputSchema?.properties?.recency?.type === "string", "recency must be declared string");
     assert(JSON.stringify(tool.inputSchema.required) === '["query"]', "query must be the only required argument");
     assert(tool.inputSchema.additionalProperties === false, "additionalProperties must be false");
   });
@@ -91,6 +98,13 @@ try {
   check("tools/call with a non-numeric numResults: -32602 Invalid params", () => {
     assert(badCount.error?.code === -32602, `expected -32602, got ${JSON.stringify(badCount)}`);
     assert(/numResults/.test(badCount.error.message), `unexpected message: ${badCount.error.message}`);
+  });
+
+  client.send(toolsCallRequest(50, { query, recency: "hourly" }));
+  const badFilter = await client.reply(50);
+  check("tools/call with an invalid filter recency: -32602 Invalid params", () => {
+    assert(badFilter.error?.code === -32602, `expected -32602, got ${JSON.stringify(badFilter)}`);
+    assert(/recency/.test(badFilter.error.message), `unexpected message: ${badFilter.error.message}`);
   });
 
   // ---------------------------------------------------------------- cancellation
@@ -126,7 +140,7 @@ try {
 
     check(`search returned real results (backend reachable)`, () => {
       assert(!first?.result?.isError, `search failed: ${first?.result?.content?.[0]?.text || networkFailure}`);
-      assert(/^\d+ results for ".+" \(via (exa|tavily|bing)\)$/.test(first.result.content[0].text.split("\n")[0]), `unexpected first line: ${first.result.content[0].text.split("\n")[0]}`);
+      assert(/^\d+ results for ".+" \(via (exa|tavily|bing|duckduckgo|searxng|brave)\)$/.test(first.result.content[0].text.split("\n")[0]), `unexpected first line: ${first.result.content[0].text.split("\n")[0]}`);
     });
 
     if (first && !first.result.isError) {
@@ -135,7 +149,7 @@ try {
       const second = await client.reply(8, { timeout: waitMs });
       check("identical repeat call is served from the cache (S4)", () => {
         const head = second.result.content[0].text.split("\n")[0];
-        assert(/^\d+ results for ".+" \(via (exa|tavily|bing), cached\)$/.test(head), `expected a ", cached" tag, got: ${head}`);
+        assert(/^\d+ results for ".+" \(via (exa|tavily|bing|duckduckgo|searxng|brave), cached\)$/.test(head), `expected a ", cached" tag, got: ${head}`);
         const upstreamAfter = (client.stderr.match(/vendor \w+ served/g) || []).length;
         assert(upstreamAfter === upstreamBefore, `upstream was called again: ${upstreamBefore} -> ${upstreamAfter}`);
         assert(/cache hit for/.test(client.stderr), "the cache hit must be visible on stderr");

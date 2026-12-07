@@ -70,7 +70,7 @@ test("G11: WEBSEARCH_VENDORS=nonsense names the legal values instead of printing
     const text = call.result.content[0].text;
     assert.equal(call.result.isError, true);
     assert.match(text, /WEBSEARCH_VENDORS="nonsense"/);
-    assert.match(text, /valid names are exa, tavily, bing/);
+    assert.match(text, /valid names are exa, tavily, bing, duckduckgo, searxng, brave/);
     assert.doesNotMatch(text, /Attempts:\n- *$/);
     assertCleanStdout(client);
     await client.close();
@@ -83,7 +83,10 @@ test("a legal configuration starts normally and answers protocol-level errors co
   const client = startServer({ WEBSEARCH_TIMEOUT_MS: "12000", WEBSEARCH_TTL_MS: "60000", WEBSEARCH_CACHE_MAX: "64" });
   try {
     assert.match(await client.waitFor((_m, s) => /ready — vendors: exa -> tavily -> bing/.test(s) && s, { label: "ready line" }), /ready/);
-    assert.match(client.stderr, /config: vendors=exa -> tavily -> bing timeoutMs=12000 maxChars=12000 ttlMs=60000 cacheMax=64/);
+    assert.match(
+      client.stderr,
+      /config: vendors=exa -> tavily -> bing timeoutMs=12000 maxChars=12000 ttlMs=60000 cacheMax=64 maxInflight=16 cooldownMs=60000 failureThreshold=2 bingHost=cn\.bing\.com/,
+    );
     assert.doesNotMatch(client.stderr, /configuration error/);
 
     client.send({ jsonrpc: "2.0", id: 1, method: "ping" });
@@ -199,5 +202,71 @@ test("stdin EOF still flushes replies for piped one-shot input and exits cleanly
     assert.equal((await client.reply(2)).error.code, -32602);
   } finally {
     client.kill();
+  }
+});
+
+test("v1.3.0 stdio: tools/list exposes annotations & filters, invalid filters return -32602, and new env vars validate cleanly", async () => {
+  const client = startServer({
+    WEBSEARCH_VENDORS: "duckduckgo,searxng,brave",
+    WEBSEARCH_BING_HOST: "www.bing.com",
+    WEBSEARCH_COOLDOWN_MS: "45000",
+    WEBSEARCH_FAILURE_THRESHOLD: "3",
+    SEARXNG_URL: "https://searx.example.org/",
+    BRAVE_API_KEY: "test-brave-key",
+  });
+  try {
+    await client.waitFor((_m, s) => /ready — vendors: duckduckgo -> searxng -> brave/.test(s), {
+      label: "v1.3.0 ready line",
+    });
+    assert.match(client.stderr, /cooldownMs=45000 failureThreshold=3 bingHost=www\.bing\.com/);
+
+    client.send({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+    const list = await client.reply(1);
+    const tool = list.result.tools.find((t) => t.name === "web_search");
+    assert.deepEqual(tool.annotations, {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    });
+    assert.ok(tool.inputSchema.properties.includeDomains);
+    assert.ok(tool.inputSchema.properties.excludeDomains);
+    assert.ok(tool.inputSchema.properties.recency);
+
+    client.send(toolsCallRequest(2, { query: "q", includeDomains: ["https://bad.example.com"] }));
+    const badDom = await client.reply(2);
+    assert.equal(badDom.error.code, -32602);
+    assert.match(badDom.error.message, /invalid domain/);
+
+    client.send(toolsCallRequest(3, { query: "q", recency: "decade" }));
+    const badRecency = await client.reply(3);
+    assert.equal(badRecency.error.code, -32602);
+    assert.match(badRecency.error.message, /"recency" must be one of/);
+
+    assertCleanStdout(client);
+    const { code } = await client.close();
+    assert.equal(code, 0);
+  } finally {
+    client.kill();
+  }
+
+  // Bad v1.3.0 env vars surface clearly on tools/call
+  const badEnvClient = startServer({
+    SEARXNG_URL: "ftp://invalid.local",
+    WEBSEARCH_BING_HOST: "https://bing.com",
+    WEBSEARCH_COOLDOWN_MS: "fast",
+  });
+  try {
+    badEnvClient.send(toolsCallRequest(1, { query: "anything" }));
+    const call = await badEnvClient.reply(1);
+    assert.equal(call.result.isError, true);
+    const text = call.result.content[0].text;
+    assert.match(text, /SEARXNG_URL=.*unsupported protocol/);
+    assert.match(text, /WEBSEARCH_BING_HOST=.*not a valid hostname/);
+    assert.match(text, /WEBSEARCH_COOLDOWN_MS="fast"/);
+    assertCleanStdout(badEnvClient);
+    await badEnvClient.close();
+  } finally {
+    badEnvClient.kill();
   }
 });
