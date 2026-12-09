@@ -1,9 +1,7 @@
 name: Release
 
+# Manual-only until npm publishing credentials (NPM_TOKEN or Trusted Publishing) are configured.
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
 
 permissions:

@@ -63,17 +63,13 @@ node smoke-test.mjs "杭州周末天气"  # 完整冒烟：真联网搜索 + 缓
 
 > 注意区分两个标记：同一批次（未等返回）连发相同请求走的是 inflight 合并，首行是 `shared with a concurrent call`；只有**前一次已经返回**的相同请求（或更小 `numResults` 的超集请求）才会命中缓存并显示 `, cached`。
 
-### 2. 接入（npm / `npx` 或本地路径）
+### 2. 接入（两种通用方式）
 
-推荐直接通过 `npx -y websearch-ring` 免克隆接入，也可以 clone 后用本地绝对路径启动。
+将仓库克隆到本地，路径改成你机器上的绝对路径。
 
 **方式 A — CLI（例：Claude Code）**
 
 ```bash
-# 直接使用 npm 包（推荐）
-claude mcp add websearch-ring -- npx -y websearch-ring
-
-# 或使用本地克隆路径
 claude mcp add websearch-ring -- node /absolute/path/to/websearch-ring/index.js
 ```
 
@@ -84,8 +80,8 @@ claude mcp add websearch-ring -- node /absolute/path/to/websearch-ring/index.js
 {
   "mcpServers": {
     "websearch-ring": {
-      "command": "npx",
-      "args": ["-y", "websearch-ring"],
+      "command": "node",
+      "args": ["/absolute/path/to/websearch-ring/index.js"],
       "env": {
         "WEBSEARCH_VENDORS": "exa,tavily,bing",
         "WEBSEARCH_TIMEOUT_MS": "12000",
@@ -100,13 +96,7 @@ claude mcp add websearch-ring -- node /absolute/path/to/websearch-ring/index.js
 }
 ```
 
-如果希望全局安装：
-
-```bash
-npm install -g websearch-ring
-```
-
-安装后可直接把 `"command"` 设为 `"websearch-ring"`（`args: []`）；也支持本地路径 `"command": "node", "args": ["/absolute/path/to/websearch-ring/index.js"]`。任何支持 **command + args + env** 的 MCP 客户端都是同一套路（已正确解析 symlink 与 Windows 路径大小写）。
+任何支持 **command + args + env** 的 MCP 客户端都是同一套路（支持 symlink 与 Windows 路径大小写）。
 
 ---
 
@@ -232,13 +222,13 @@ websearch-ring is misconfigured, so no search was performed. Fix the environment
 | `node smoke-test.mjs "query"` | 完整冒烟：真实搜索 + 缓存命中断言 | 是 |
 
 - **CI（`.github/workflows/ci.yml`）**：阻塞 job 在 **Ubuntu（Node 18 / 20 / 22）与 Windows（Node 20）** 矩阵上运行语法检查、`npm test` 和 `node smoke-test.mjs --offline`（离线、确定性，失败即红灯）；真实联网冒烟是独立、非阻塞 job（`continue-on-error: true`，支持 `workflow_dispatch` 手动触发）。
-- **自动发布（`.github/workflows/release.yml`）**：推送 `v*` 标签（或手动 `workflow_dispatch`）时自动校验标签与 `package.json` 版本一致、运行语法检查 / `npm test` / 离线冒烟，并通过 `npm publish --provenance --access public` 发布到 npm（支持 npm Trusted Publishing / `NPM_TOKEN`）。
+- **npm 发布（`.github/workflows/release.yml`）**：当前为手动触发（`workflow_dispatch`），推 `v*` 标签不会自动触发；后续如配置好 `NPM_TOKEN` Secret 或 npm Trusted Publishing，可直接在 Actions 手动触发发布。
 
 ---
 
 ## 与同类方案的差异
 
-1. **最轻**：单文件、零依赖，`npx -y websearch-ring` 即开即用
+1. **最轻**：单文件、零依赖，clone 后直接 `node index.js` 运行
 2. **Keyless-first + 可插拔后端**：默认零 Key 开箱可用，可按需组合 Exa / Tavily / Bing / DuckDuckGo / SearXNG / Brave
 3. **高可用闭环**：熔断冷却 + 有界超集缓存 + 并发合并 + 可取消同时具备
 4. **可审计 & 标准 MCP**：`via` / `attempts` 透明、配置错误不被吞、标准 `annotations` 与严格参数校验
